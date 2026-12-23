@@ -1,0 +1,226 @@
+{
+  "organization": "aquarius lab, merlin numa",
+  "verifier": "softspace_local_ai_verify_all",
+  "verdict": "PASS",
+  "passed": 7,
+  "total": 7,
+  "checks": {
+    "01_public_hygiene": {
+      "pass": true,
+      "info": {
+        "leaked_hits": [],
+        "total_hits": 0
+      }
+    },
+    "02_cpu_gateway_setup": {
+      "pass": true,
+      "info": {
+        "test_softdeck_unit": {
+          "rc": 0,
+          "ok": true
+        },
+        "hf_v3_coprocessor:audit10k": {
+          "rc": 0,
+          "ok": true
+        },
+        "hf_v3_coprocessor:abstract_prove": {
+          "rc": 0,
+          "ok": true
+        },
+        "hf_v3_coprocessor:splice_verify": {
+          "rc": 0,
+          "ok": true
+        },
+        "hf_v3_coprocessor:superopt_crystal": {
+          "rc": 0,
+          "ok": true
+        },
+        "hf_v3_f1_f5_parity": {
+          "rc": 0,
+          "ok": true
+        },
+        "hf_v3_publication_bench": {
+          "rc": 0,
+          "ok": true
+        },
+        "dsv41_sc100m_cpu": {
+          "rc": 0,
+          "ok": true
+        },
+        "pulsar_verify": {
+          "rc": 0,
+          "ok": true
+        },
+        "setup_models:list": {
+          "rc": 0,
+          "ok": true
+        },
+        "setup_models:detect_hw": {
+          "rc": 0,
+          "ok": true
+        },
+        "setup_models:qwen4_dry": {
+          "rc": 0,
+          "ok": true
+        },
+        "setup_models:dsv41_dry": {
+          "rc": 0,
+          "ok": true
+        },
+        "setup_models:kimi_dry": {
+          "rc": 0,
+          "ok": true
+        },
+        "local_ai_gateway:selftest": {
+          "rc": 0,
+          "ok": true
+        }
+      }
+    },
+    "03_binary_hygiene_0_fma_0_ldgsts": {
+      "pass": true,
+      "info": {
+        "fma_ops": 0,
+        "sm75_ldgsts": 0
+      }
+    },
+    "04_wasm_0_import_parity": {
+      "pass": true,
+      "info": {
+        "coprocessor/wasm/softdeck.wasm": {
+          "bytes": 23694,
+          "imports": 0,
+          "exports": 38
+        },
+        "engines/jolt_pulsar_kimi/pulsar/wasm/pulsar.wasm": {
+          "bytes": 212244,
+          "imports": 0,
+          "exports": 104
+        }
+      }
+    },
+    "05_lean4_21_formal_spines": {
+      "pass": true,
+      "info": {
+        "HyperFactoredCoreUnificationProofs.lean": {
+          "pass": true,
+          "decls": 7
+        },
+        "HyperFactoredFrontierProofs.lean": {
+          "pass": true,
+          "decls": 28
+        },
+        "JoltSoftspaceProofs.lean": {
+          "pass": true,
+          "decls": 126
+        },
+        "SoftDeckProofs.lean": {
+          "pass": true,
+          "decls": 19
+        },
+        "SoftWarpDataLoaderProofs.lean": {
+          "pass": true,
+          "decls": 9
+        },
+        "SoftspaceCrystalStdlibProofs.lean": {
+          "pass": true,
+          "decls": 38
+        },
+        "pulsar/policy.lean": {
+          "pass": true,
+          "decls": 8
+        },
+        "pulsar/algebra.lean": {
+          "pass": true,
+          "decls": 14
+        },
+        "pulsar/reverse_uno.lean": {
+          "pass": true,
+          "decls": 5
+        },
+        "pulsar/jolt_spec.lean": {
+          "pass": true,
+          "decls": 12
+        },
+        "pulsar/cavity_core.lean": {
+          "pass": true,
+          "decls": 3
+        },
+        "pulsar/kinetic_school.lean": {
+          "pass": true,
+          "decls": 10
+        },
+        "pulsar/recursive_prime_rewind.lean": {
+          "pass": true,
+          "decls": 5
+        },
+        "pulsar/untraining.lean": {
+          "pass": true,
+          "decls": 9
+        },
+        "pulsar/acoustic_language.lean": {
+          "pass": true,
+          "decls": 13
+        },
+        "pulsar/manifold_4d_swirl.lean": {
+          "pass": true,
+          "decls": 6
+        },
+        "pulsar/intent_header.lean": {
+          "pass": true,
+          "decls": 7
+        },
+        "pulsar/highwayman_spec.lean": {
+          "pass": true,
+          "decls": 15
+        },
+        "pulsar/round_form_spec.lean": {
+          "pass": true,
+          "decls": 13
+        },
+        "pulsar/pulsar_spec.lean": {
+          "pass": true,
+          "decls": 10
+        },
+        "pulsar/qbit_zkqx_bridge.lean": {
+          "pass": true,
+          "decls": 6
+        },
+        "_summary": {
+          "modules": 21,
+          "total_decls": 363
+        }
+      }
+    },
+    "06_cuda_bare_silicon_self_tests": {
+      "pass": true,
+      "info": {
+        "test_hwm1_n2_mlora": {
+          "pass": true
+        },
+        "hyperfactored_v3_f1_f5_sm86": {
+          "pass": true,
+          "gevals_per_sec": 50.222,
+          "parity_xor": "0xafed657aecc5aa31"
+        },
+        "dsv41_swarmchamber_100m_sm75_sm86": {
+          "pass": true,
+          "parity_50k_xor": "0x000002f81b69808f",
+          "T_hot_GPU_ms": 8.212
+        },
+        "qwen4_swarm_cuda": {
+          "pass": true,
+          "o1_vram_kv_mb": 56.88,
+          "centroid_10m_us": 35.43
+        }
+      }
+    },
+    "07_pdf_and_zenodo_metadata": {
+      "pass": true,
+      "info": {
+        "zenodo_version": "1.0.0",
+        "pdf_bytes": 1341794
+      }
+    }
+  }
+}

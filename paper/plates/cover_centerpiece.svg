@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 520" width="640" height="520" role="img">
+  <title>softspace-local-ai architectural cover engraving</title>
+  <desc>archival geometric engraving depicting three concentric memory horizons, horizontal merlin tunnel streaming waves, and a central reversible cymatic octahedron core.</desc>
+  <!-- subtle radial coordinate hairlines -->
+  <g stroke="#AFA58E" stroke-width="0.7" fill="none" opacity="0.75">
+    <line x1="40" y1="260" x2="600" y2="260"/>
+    <line x1="320" y1="20" x2="320" y2="500"/>
+    <line x1="120" y1="60" x2="520" y2="460"/>
+    <line x1="520" y1="60" x2="120" y2="460"/>
+    <circle cx="320" cy="260" r="224" stroke-dasharray="3 4"/>
+    <circle cx="320" cy="260" r="192"/>
+  </g>
+  <!-- 3-tier concentric memory rings (1T sparse vault -> 10M L2 fingerprint -> 56.88 MiB active VRAM) -->
+  <circle cx="320" cy="260" r="168" fill="#EFE9D9" fill-opacity="0.55" stroke="#292720" stroke-width="1.6"/>
+  <circle cx="320" cy="260" r="126" fill="#2F4F45" fill-opacity="0.09" stroke="#2F4F45" stroke-width="1.45"/>
+  <circle cx="320" cy="260" r="84" fill="#2B5591" fill-opacity="0.10" stroke="#2B5591" stroke-width="1.35"/>
+  <!-- 16 radial shard ticks on L2 fingerprint ring -->
+  <g stroke="#2F4F45" stroke-width="1.2">
+    <line x1="320" y1="92" x2="320" y2="108"/><line x1="320" y1="412" x2="320" y2="428"/>
+    <line x1="152" y1="260" x2="168" y2="260"/><line x1="472" y1="260" x2="488" y2="260"/>
+    <line x1="201" y1="141" x2="213" y2="153"/><line x1="427" y1="367" x2="439" y2="379"/>
+    <line x1="439" y1="141" x2="427" y2="153"/><line x1="213" y1="367" x2="201" y2="379"/>
+  </g>
+  <!-- Prussian blue bidirectional Merlin Tunnel streaming braids -->
+  <g fill="none" stroke="#2B5591" stroke-width="1.65" opacity="0.88">
+    <path d="M 62,216 C 170,180 230,235 320,260 C 410,285 470,340 578,304"/>
+    <path d="M 62,304 C 170,340 230,285 320,260 C 410,235 470,180 578,216"/>
+    <path d="M 86,260 C 175,214 238,214 320,260 C 402,306 465,306 554,260" stroke="#AA7323" stroke-width="1.35"/>
+    <path d="M 86,260 C 175,306 238,306 320,260 C 402,214 465,214 554,260" stroke="#2F4F45" stroke-width="1.35"/>
+  </g>
+  <!-- Outer isometric diamond framing the cymatic pod -->
+  <polygon points="320,104 476,260 320,416 164,260" fill="none" stroke="#1C1A16" stroke-width="1.5"/>
+  <polygon points="320,148 432,260 320,372 208,260" fill="none" stroke="#7D6A3E" stroke-width="1.05"/>
+  <!-- Central faceted reversible N5 octahedron core -->
+  <polygon points="320,206 374,260 320,314 266,260" fill="#7D6A3E" fill-opacity="0.22" stroke="#1C1A16" stroke-width="1.8"/>
+  <polygon points="320,206 374,260 320,260" fill="#2F4F45" fill-opacity="0.45"/>
+  <polygon points="320,206 266,260 320,260" fill="#AA7323" fill-opacity="0.32"/>
+  <polygon points="320,314 374,260 320,260" fill="#2B5591" fill-opacity="0.36"/>
+  <polygon points="320,314 266,260 320,260" fill="#1C1A16" fill-opacity="0.22"/>
+  <line x1="266" y1="260" x2="374" y2="260" stroke="#1C1A16" stroke-width="1.2"/>
+  <line x1="320" y1="206" x2="320" y2="314" stroke="#1C1A16" stroke-width="1.2"/>
+  <circle cx="320" cy="260" r="8.5" fill="#F8F4EA" stroke="#1C1A16" stroke-width="1.6"/>
+  <!-- Endpoint anchor dots -->
+  <circle cx="320" cy="104" r="4" fill="#2F4F45"/>
+  <circle cx="320" cy="416" r="4" fill="#2F4F45"/>
+  <circle cx="164" cy="260" r="4" fill="#2B5591"/>
+  <circle cx="476" cy="260" r="4" fill="#2B5591"/>
+</svg>

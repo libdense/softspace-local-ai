@@ -1,0 +1,7 @@
+softspace-local-ai
+copyright 2026 aquarius lab and merlin numa (https://aquariuslab.org/)
+
+this product includes software developed at aquarius lab (merlin numa).
+licensed under the apache license, version 2.0 (see LICENSE).
+upstream model weights downloaded from huggingface remain governed by their
+respective model licenses.

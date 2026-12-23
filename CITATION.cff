@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+message: "cite softspace-local-ai, jolt hybrid streaming, pulsar cymatic folding, 1-trillion-token o(1) kv cavities, or the hyperfactor-ipr silicon co-processor using this metadata."
+type: software
+title: "softspace-local-ai: 1-trillion-token context, hybrid 2.8t frontier model streaming on 8 gb gpus, and zero-token silicon verification"
+abstract: "a zero-dependency c11, cuda (sm_75 and sm_86), freestanding webassembly v1, and python local ai framework uniting 1-trillion-token o(1) kv context for qwen4-35b-a3b (56.88 mib fixed gpu kv, 24.83 tok/s in 6.36 gib vram), jolt gpu+cpu+io_uring nvme hybrid streaming for deepseek-v4.1-flash (18,374.6 tok/s 128k prefill, 213.8-392.2 tok/s nvme, 1.66 gb peak vram), jolt x pulsar cymatic folding for 2.8t kimi-k3.1-pro (6.68 gb vram, 13.45x fold, 237.6 kb live cavity), and the hyperfactor-ipr silicon co-processor (1,000,000 audits in 45.91 ms at $0 tokens, 21,020 verified loc in 122.75 ms, 50.49 gevals/s). ships bundled hwm1 specialist vaults, huggingface setup scripts, and 21 live-verified pure-kernel lean 4.37.1 proof modules (363 declarations)."
+authors:
+  - name: "aquarius lab"
+    website: "https://aquariuslab.org/"
+  - family-names: "numa"
+    given-names: "merlin"
+    affiliation: "aquarius lab"
+    alias: "@merlin_numa"
+version: "1.0.0"
+date-released: "2026-12-22"
+license: Apache-2.0
+url: "https://aquariuslab.org/"
+repository-code: "https://github.com/libdense/softspace-local-ai"
+keywords:
+  - softspace-local-ai
+  - softspace
+  - hyperfactor-ipr
+  - jolt
+  - pulsar
+  - 1 trillion token context
+  - mixture of experts streaming
+  - merlin tunnel
+  - merlin funnel
+  - formal verification
+  - lean 4
+  - cuda
+  - webassembly
+preferred-citation:
+  type: report
+  title: "softspace-local-ai: 1-trillion-token context, hybrid 2.8t frontier model streaming on 8 gb gpus, and zero-token silicon verification"
+  authors:
+    - name: "aquarius lab"
+    - family-names: "numa"
+      given-names: "merlin"
+      affiliation: "aquarius lab"
+  year: 2026
+  institution:
+    name: "aquarius lab"
+  notes: "paired technical monograph and reproducible software archive (see paper/SOFTSPACE_LOCAL_AI_PREPRINT.md and paper/softspace_local_ai_preprint_v1.0.0.pdf)."

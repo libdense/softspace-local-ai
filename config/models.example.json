@@ -1,0 +1,36 @@
+{
+  "schema": "softspace-local-ai.config.v1",
+  "pure_softspace_only": true,
+  "allow_non_softspace_escape_hatches": false,
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8080
+  },
+  "models_dir": "./models",
+  "models": {
+    "starter-specialists": {
+      "ready": true,
+      "vaults": {
+        "crystal_stdlib": "specialists/vaults/crystal_stdlib/shard_0000.hwm1",
+        "purified_golden": "specialists/vaults/purified_golden/shard_0000.hwm1"
+      },
+      "coprocessor_bin": "bin/hf_v3_coprocessor",
+      "pulsar_wasm": "engines/jolt_pulsar_kimi/pulsar/wasm/pulsar.wasm"
+    },
+    "qwen4-35b-a3b": {
+      "ready": false,
+      "setup_cmd": "python3 scripts/setup_models.py --model qwen4-35b-a3b",
+      "engine_bin": "bin/qwen4_swarm_cuda"
+    },
+    "deepseek-v4.1-flash": {
+      "ready": false,
+      "setup_cmd": "python3 scripts/setup_models.py --model deepseek-v4.1-flash",
+      "engine_bin": "bin/dsv41_rtx2080_stream_engine"
+    },
+    "kimi-k3.1-pro": {
+      "ready": false,
+      "setup_cmd": "python3 scripts/setup_models.py --model kimi-k3.1-pro",
+      "engine_bin": "bin/kimi_k31_session"
+    }
+  }
+}

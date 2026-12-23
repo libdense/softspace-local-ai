@@ -1,0 +1,11 @@
+bin/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.a
+*.cubin
+.DS_Store
+paper/*.html
+
+*.bin

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>softspace-local-ai</title>
+  <desc>softspace-local-ai geometric mark. three concentric rings encode the 3-tier o(1) memory hierarchy (l2 fingerprint index, fixed 56.88 mib active vram cavity, and 1-trillion-token sparse address horizon), bisected by a horizontal merlin tunnel streaming channel meeting at the central reversible n5 cymatic core.</desc>
+  <g fill="none" stroke="#000000" stroke-linecap="square">
+    <circle cx="256" cy="256" r="198" stroke-width="18"/>
+    <circle cx="256" cy="256" r="134" stroke-width="11"/>
+    <line x1="34" y1="256" x2="178" y2="256" stroke-width="14"/>
+    <line x1="334" y1="256" x2="478" y2="256" stroke-width="14"/>
+    <line x1="256" y1="58" x2="256" y2="178" stroke-width="10"/>
+    <line x1="256" y1="334" x2="256" y2="454" stroke-width="10"/>
+  </g>
+  <path fill="#000000" fill-rule="evenodd" d="M 256,174 L 338,256 L 256,338 L 174,256 Z M 256,210 L 302,256 L 256,302 L 210,256 Z"/>
+  <circle cx="256" cy="256" r="16" fill="#000000"/>
+</svg>

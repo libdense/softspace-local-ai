@@ -1,0 +1,37 @@
+{
+  "title": "softspace-local-ai: 1-trillion-token context, hybrid 2.8t frontier model streaming on 8 gb gpus, and zero-token silicon verification",
+  "upload_type": "software",
+  "description": "softspace-local-ai is a self-contained, zero-dependency c11, cuda (portable sm_75 and sm_86, 0 ldgsts), freestanding webassembly v1, and python local ai suite from aquarius lab (https://aquariuslab.org/) and merlin numa (@merlin_numa). it unifies four live-verified bare-silicon systems: (1) a 3-tier o(1) 1-trillion-token random-access context engine for qwen4-35b-a3b on a single 8 gb rtx 3070 with a fixed 56.88 mib active gpu kv footprint (343,370,683x reduction vs 18.19 pib raw bf16), 26.68-35.42 us l2 scans up to 10m tokens, 0.31 ms exact recall at token #999.9b, 24.83 tok/s live decode inside 6.36 gib vram, and 696/696 tamper refusal; (2) the jolt gpu + cpu avx2 + io_uring nvme streaming hybrid for 40-layer deepseek-v4.1-flash delivering 18,374.6 tok/s 128k batched prefill, 213.8-392.2 tok/s direct nvme streaming, 1.66 gb peak vram, 0 b swap, and 100% lossless 3-head mtp speculation; (3) the jolt x pulsar cymatic hybrid running 93-layer 2.8-trillion-parameter kimi-k3.1-pro inside 6.68 gb vram with 13.45x backbone folding, a fixed 237.6 kb live working cavity, 2,195,629 vacuum expert skips, 109,184/109,184 tamper catch, and a 0-import 212 kb wasm32 core; and (4) the hyperfactor-ipr silicon co-processor executing 1,000,000 full code audit loops in 45.91 ms at $0 cloud tokens, 0.79 ns universal 2^64 safety proofs, 41.82 ns 256-module sheaf-ipr branching, 21,020 verified loc in 122.75 ms with 0 defects, and 50.49 gevals/s rtx 3070 throughput. ships bundled sealed hwm1 specialist vaults, one-command huggingface setup scripts, 21 live-verified pure-kernel lean 4.37.1 proof modules (363 declarations, 0 sorry, 0 custom axioms), and the dense-plates technical monograph (paper/softspace_local_ai_preprint_v1.0.0.pdf).",
+  "creators": [
+    {
+      "name": "aquarius lab"
+    },
+    {
+      "name": "numa, merlin",
+      "affiliation": "aquarius lab"
+    }
+  ],
+  "license": "Apache-2.0",
+  "access_right": "open",
+  "version": "1.0.0",
+  "language": "eng",
+  "keywords": [
+    "softspace-local-ai",
+    "softspace",
+    "hyperfactor-ipr",
+    "jolt",
+    "pulsar",
+    "1 trillion token context",
+    "kv cache compression",
+    "mixture of experts streaming",
+    "io_uring",
+    "merlin tunnel",
+    "merlin funnel",
+    "reversible computing",
+    "lean 4",
+    "cuda",
+    "webassembly",
+    "formal verification"
+  ],
+  "notes": "paired publication with hyperfactor-ipr (https://github.com/libdense/hyperfactored-ipr) by aquarius lab (https://aquariuslab.org/) and merlin numa (https://x.com/merlin_numa). run `make cpu cuda wasm lean && make test && python3 -B -O scripts/verify_all.py` to reproduce all 7 bare-silicon, wasm, and lean 4.37.1 verification gates."
+}
