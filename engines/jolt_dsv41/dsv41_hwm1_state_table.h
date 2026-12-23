@@ -464,6 +464,29 @@ typedef struct __attribute__((aligned(64))) {
 DSV41_STATIC_ASSERT(sizeof(Dsv41Wp2V5Mha64Header) == 64,
                     "Dsv41Wp2V5Mha64Header must be exact 64 B cache-line POD");
 
+/* Exact 64 B POD Header for Wave DS-S3 Block-32 Q4 64-Head MHA64 Layer Slab (63.0 MiB/layer -> 2.46 GiB 40L!) */
+typedef struct __attribute__((aligned(64))) {
+    uint32_t magic;            /* 0x3441484DU ("MHA4") */
+    uint32_t layer_id;
+    uint32_t num_heads;        /* 64 */
+    uint32_t kv_dim;           /* 512 */
+    uint32_t q_lora_dim;       /* 1280 */
+    uint32_t hidden_dim;       /* 5120 */
+    uint32_t off_wqb_q4;       /* 32768 x 640 uint8 (20.0 MiB) */
+    uint32_t off_wqb_sc;       /* 32768 x 40 uint16 FP16 (2.5 MiB) */
+    uint32_t off_woa_q4;       /* 8192 x 2048 uint8 (16.0 MiB) */
+    uint32_t off_woa_sc;       /* 8192 x 128 uint16 FP16 (2.0 MiB) */
+    uint32_t off_wob_q4;       /* 5120 x 4096 uint8 (20.0 MiB) */
+    uint32_t off_wob_sc;       /* 5120 x 256 uint16 FP16 (2.5 MiB) */
+    uint32_t q4_group_size;    /* 32 */
+    uint32_t reserved0;
+    uint32_t mha4_mac32;
+    uint32_t total_bytes;      /* 66,060,352 B exact (63.000 MiB) */
+} Dsv41Mha64Q4Header;
+
+DSV41_STATIC_ASSERT(sizeof(Dsv41Mha64Q4Header) == 64,
+                    "Dsv41Mha64Q4Header must be exact 64 B cache-line POD");
+
 /* Exact 640 B POD Header for Phase 8 Win #4 Real Qwen4-35B-A3B Layer Slab */
 typedef struct __attribute__((aligned(64))) {
     uint32_t magic;            /* 0x51573435U ("QW45") */

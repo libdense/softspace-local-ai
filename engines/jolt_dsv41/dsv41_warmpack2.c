@@ -2228,6 +2228,218 @@ static int pack_v5_real_model(const char *out_path, const char *from_st,
     return 0;
 }
 
+static int pack_mha64_sidecar_only(const char *out_path, const char *from_st, int n_layers) {
+    double t0 = now_ms();
+    char idx_path[1024];
+    snprintf(idx_path, sizeof(idx_path), "%s/model.safetensors.index.json", from_st);
+    char *idx_json = load_text_file_bounded(idx_path, 32ULL * 1024ULL * 1024ULL);
+    if (!idx_json) { fprintf(stderr, "ERROR: missing model.safetensors.index.json in %s\n", from_st); return 2; }
+    ShardStreamCache sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.fd = -1;
+
+    Dsv41Wp2V5Mha64Header proto_mh;
+    wp2_compute_mha64_layout(5120U, 512U, 1280U, &proto_mh);
+    const size_t stride = (size_t)proto_mh.total_bytes;
+
+    int fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) { free(idx_json); return 3; }
+
+    uint8_t hdr64[64];
+    memset(hdr64, 0, sizeof(hdr64));
+    memcpy(hdr64, "HWM1MHA6", 8);
+    uint32_t ver = 1U, nl = (uint32_t)n_layers, st32 = (uint32_t)stride;
+    memcpy(hdr64 + 8,  &ver,  4);
+    memcpy(hdr64 + 12, &nl,   4);
+    memcpy(hdr64 + 16, &st32, 4);
+    memcpy(hdr64 + 28, "DAAT", 4);
+    if (write_all_fd(fd, hdr64, 64) != 0) { close(fd); free(idx_json); return 4; }
+
+    uint8_t *mh_slab = NULL;
+    if (posix_memalign((void **)&mh_slab, 4096, stride) != 0 || !mh_slab) {
+        close(fd); free(idx_json); return 5;
+    }
+    int engram_packed = 0;
+    for (int L = 0; L < n_layers; L++) {
+        memset(mh_slab, 0, stride);
+        Dsv41Wp2V5Mha64Header mh = proto_mh;
+        mh.layer_id = (uint32_t)L;
+        char tn[160], ts[160];
+        snprintf(tn, sizeof(tn), "layers.%d.attn.wq_b.weight", L);
+        snprintf(ts, sizeof(ts), "layers.%d.attn.wq_b.scale",  L);
+        int ok = (read_fp8_b32_submatrix_to_q8(&sc, from_st, idx_json, tn, ts, 32768, 1280, 1280,
+                    (int8_t *)(mh_slab + mh.off_wqb_full_q8), (float *)(mh_slab + mh.off_wqb_full_sc)) == 0);
+        snprintf(tn, sizeof(tn), "layers.%d.attn.wo_a.weight", L);
+        snprintf(ts, sizeof(ts), "layers.%d.attn.wo_a.scale",  L);
+        ok = ok && (read_fp8_b32_submatrix_to_q8(&sc, from_st, idx_json, tn, ts, 8192, 4096, 4096,
+                    (int8_t *)(mh_slab + mh.off_woa_q8), (float *)(mh_slab + mh.off_woa_sc)) == 0);
+        snprintf(tn, sizeof(tn), "layers.%d.attn.wo_b.weight", L);
+        snprintf(ts, sizeof(ts), "layers.%d.attn.wo_b.scale",  L);
+        ok = ok && (read_fp8_b32_submatrix_to_q8(&sc, from_st, idx_json, tn, ts, 5120, 8192, 8192,
+                    (int8_t *)(mh_slab + mh.off_wob_full_q8), (float *)(mh_slab + mh.off_wob_full_sc)) == 0);
+        if (!ok) {
+            fprintf(stderr, "ERROR: failed packing MHA64 layer %d\n", L);
+            free(mh_slab); close(fd); shard_cache_close(&sc); free(idx_json); return 6;
+        }
+        if (L == 1 || L == 14) {
+            snprintf(tn, sizeof(tn), "layers.%d.engram.k_weight", L);
+            int ek = read_bf16_rows(&sc, from_st, idx_json, tn, 0ULL, 4, 5120, (float *)(mh_slab + mh.off_engram_k));
+            snprintf(tn, sizeof(tn), "layers.%d.engram.q_weight", L);
+            int eq = read_bf16_rows(&sc, from_st, idx_json, tn, 0ULL, 4, 5120, (float *)(mh_slab + mh.off_engram_q));
+            if (ek == 0 && eq == 0) engram_packed++;
+        }
+        uint32_t mmac = dsv41_mac32_step(mh.magic ^ mh.layer_id, mh.total_bytes);
+        const uint32_t *m32 = (const uint32_t *)(mh_slab + sizeof(Dsv41Wp2V5Mha64Header));
+        size_t mn32 = ((size_t)mh.total_bytes - sizeof(Dsv41Wp2V5Mha64Header)) / 4U;
+        for (size_t i = 0; i < mn32; i += 257U) mmac = dsv41_mac32_step(mmac, m32[i]);
+        mh.mha64_mac32 = mmac;
+        memcpy(mh_slab, &mh, sizeof(mh));
+        if (write_all_fd(fd, mh_slab, stride) != 0) {
+            free(mh_slab); close(fd); shard_cache_close(&sc); free(idx_json); return 7;
+        }
+        if ((L & 7) == 7 || L == n_layers - 1) {
+            fprintf(stderr, "[mha64_sidecar] packed %d/%d layers (%.1fs)\n", L + 1, n_layers, (now_ms() - t0) * 1e-3);
+        }
+    }
+    free(mh_slab);
+    close(fd);
+    shard_cache_close(&sc);
+    free(idx_json);
+    printf("{\"ok\":true,\"layers\":%d,\"stride_bytes\":%zu,\"total_mib\":%.2f,\"engram_layers\":%d,\"elapsed_s\":%.2f}\n",
+           n_layers, stride, ((double)(64ULL + (uint64_t)n_layers * (uint64_t)stride)) / (1024.0 * 1024.0),
+           engram_packed, (now_ms() - t0) * 1e-3);
+    return 0;
+}
+
+typedef struct {
+    const int8_t *in_q8;
+    const float  *in_sc;
+    uint8_t      *out_q4;
+    uint16_t     *out_sc;
+    int           cols;
+} Q8ToQ4B32Ctx;
+
+static void q8_to_q4_b32_worker(void *arg, int r0, int r1) {
+    Q8ToQ4B32Ctx *c = (Q8ToQ4B32Ctx *)arg;
+    const int cols = c->cols;
+    const int nblk = cols >> 5;
+    const int half_c = cols >> 1;
+    for (int r = r0; r < r1; r++) {
+        const int8_t *src = c->in_q8 + (size_t)r * (size_t)cols;
+        const float   rsc = c->in_sc[r];
+        uint8_t      *dq4 = c->out_q4 + (size_t)r * (size_t)half_c;
+        uint16_t     *dsc = c->out_sc + (size_t)r * (size_t)nblk;
+        for (int b = 0; b < nblk; b++) {
+            const int8_t *sb = src + b * 32;
+            int amax_i = 0;
+            for (int j = 0; j < 32; j++) {
+                int a = sb[j] < 0 ? -sb[j] : sb[j];
+                if (a > amax_i) amax_i = a;
+            }
+            float amax_f = (float)amax_i * rsc;
+            float bsc = (amax_f > 1e-12f) ? (amax_f / 7.0f) : 0.0f;
+            float inv = (bsc > 0.0f) ? (rsc / bsc) : 0.0f;
+            dsc[b] = f32_to_f16_bits(bsc);
+            uint8_t *pb = dq4 + b * 16;
+            for (int j = 0; j < 16; j++) {
+                int q0 = (int)lrintf((float)sb[j * 2 + 0] * inv);
+                int q1 = (int)lrintf((float)sb[j * 2 + 1] * inv);
+                if (q0 < -7) q0 = -7; else if (q0 > 7) q0 = 7;
+                if (q1 < -7) q1 = -7; else if (q1 > 7) q1 = 7;
+                pb[j] = (uint8_t)(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
+            }
+        }
+    }
+}
+
+static int transcode_mha64_q8_to_q4(const char *in_q8_path, const char *out_q4_path) {
+    double t0 = now_ms();
+    int ifd = open(in_q8_path, O_RDONLY);
+    if (ifd < 0) return 2;
+    uint8_t ihdr[64];
+    if (pread(ifd, ihdr, 64, 0) != 64 || memcmp(ihdr, "HWM1MHA6", 8) != 0 || memcmp(ihdr + 28, "DAAT", 4) != 0) {
+        close(ifd); return 3;
+    }
+    uint32_t nl = 0, istride = 0;
+    memcpy(&nl, ihdr + 12, 4);
+    memcpy(&istride, ihdr + 16, 4);
+    if (nl == 0 || nl > 64 || istride < 1024U) { close(ifd); return 4; }
+
+    Dsv41Mha64Q4Header proto;
+    memset(&proto, 0, sizeof(proto));
+    proto.magic         = 0x3441484DU;
+    proto.num_heads     = 64U;
+    proto.kv_dim        = 512U;
+    proto.q_lora_dim    = 1280U;
+    proto.hidden_dim    = 5120U;
+    proto.q4_group_size = 32U;
+    uint32_t cur = 64U;
+    proto.off_wqb_q4 = cur; cur += 32768U * 640U;
+    proto.off_wqb_sc = cur; cur += 32768U * 40U * 2U;
+    proto.off_woa_q4 = cur; cur += 8192U  * 2048U;
+    proto.off_woa_sc = cur; cur += 8192U  * 128U * 2U;
+    proto.off_wob_q4 = cur; cur += 5120U  * 4096U;
+    proto.off_wob_sc = cur; cur += 5120U  * 256U * 2U;
+    proto.total_bytes = cur; /* 66,060,352 B = 63.000 MiB */
+
+    int ofd = open(out_q4_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (ofd < 0) { close(ifd); return 5; }
+    uint8_t ohdr[64];
+    memset(ohdr, 0, sizeof(ohdr));
+    memcpy(ohdr, "HWM1MHA4", 8);
+    uint32_t ver = 1U;
+    memcpy(ohdr + 8,  &ver, 4);
+    memcpy(ohdr + 12, &nl,  4);
+    memcpy(ohdr + 16, &proto.total_bytes, 4);
+    memcpy(ohdr + 28, "DAAT", 4);
+    if (write_all_fd(ofd, ohdr, 64) != 0) { close(ifd); close(ofd); return 6; }
+
+    uint8_t *in_buf = (uint8_t *)malloc((size_t)istride);
+    uint8_t *out_buf = (uint8_t *)malloc((size_t)proto.total_bytes);
+    if (!in_buf || !out_buf) { free(in_buf); free(out_buf); close(ifd); close(ofd); return 7; }
+
+    for (uint32_t L = 0; L < nl; L++) {
+        uint64_t ioff = 64ULL + (uint64_t)L * (uint64_t)istride;
+        size_t done = 0;
+        while (done < (size_t)istride) {
+            ssize_t r = pread(ifd, in_buf + done, (size_t)istride - done, (off_t)(ioff + done));
+            if (r <= 0) { free(in_buf); free(out_buf); close(ifd); close(ofd); return 8; }
+            done += (size_t)r;
+        }
+        const Dsv41Wp2V5Mha64Header *mh = (const Dsv41Wp2V5Mha64Header *)in_buf;
+        Dsv41Mha64Q4Header qh = proto;
+        qh.layer_id = L;
+
+        Q8ToQ4B32Ctx c_wqb = { (const int8_t *)(in_buf + mh->off_wqb_full_q8), (const float *)(in_buf + mh->off_wqb_full_sc),
+                               out_buf + qh.off_wqb_q4, (uint16_t *)(out_buf + qh.off_wqb_sc), 1280 };
+        wp2_pool_run(32768, q8_to_q4_b32_worker, &c_wqb);
+
+        Q8ToQ4B32Ctx c_woa = { (const int8_t *)(in_buf + mh->off_woa_q8), (const float *)(in_buf + mh->off_woa_sc),
+                               out_buf + qh.off_woa_q4, (uint16_t *)(out_buf + qh.off_woa_sc), 4096 };
+        wp2_pool_run(8192, q8_to_q4_b32_worker, &c_woa);
+
+        Q8ToQ4B32Ctx c_wob = { (const int8_t *)(in_buf + mh->off_wob_full_q8), (const float *)(in_buf + mh->off_wob_full_sc),
+                               out_buf + qh.off_wob_q4, (uint16_t *)(out_buf + qh.off_wob_sc), 8192 };
+        wp2_pool_run(5120, q8_to_q4_b32_worker, &c_wob);
+
+        uint32_t mmac = dsv41_mac32_step(qh.magic ^ qh.layer_id, qh.total_bytes);
+        const uint32_t *m32 = (const uint32_t *)(out_buf + sizeof(Dsv41Mha64Q4Header));
+        size_t mn32 = ((size_t)qh.total_bytes - sizeof(Dsv41Mha64Q4Header)) / 4U;
+        for (size_t i = 0; i < mn32; i += 257U) mmac = dsv41_mac32_step(mmac, m32[i]);
+        qh.mha4_mac32 = mmac;
+        memcpy(out_buf, &qh, sizeof(qh));
+        if (write_all_fd(ofd, out_buf, (size_t)qh.total_bytes) != 0) {
+            free(in_buf); free(out_buf); close(ifd); close(ofd); return 9;
+        }
+    }
+    free(in_buf); free(out_buf);
+    close(ifd); close(ofd);
+    printf("{\"ok\":true,\"format\":\"HWM1MHA4\",\"layers\":%u,\"stride_bytes\":%u,\"total_gib\":%.3f,\"elapsed_s\":%.2f}\n",
+           nl, proto.total_bytes, (double)(64ULL + (uint64_t)nl * (uint64_t)proto.total_bytes) / (1024.0 * 1024.0 * 1024.0),
+           (now_ms() - t0) * 1e-3);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *out_path = "dsv41_nvme_slice.wp2";
     const char *from_st  = getenv("JOLT_DSV41_MODEL_DIR");
@@ -2244,11 +2456,16 @@ int main(int argc, char **argv) {
     int num_experts = 64;
     int slice_layers = 4;
     int slice_epl = 8;
+    const char *mha64_sidecar_out = NULL;
+    const char *trans_q4_in = NULL;
+    const char *trans_q4_out = NULL;
     uint32_t mode = 3U;
     uint32_t model_kind = JOLT_MODEL_DSV41_FLASH;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
+        else if (strcmp(argv[i], "--pack-mha64-sidecar") == 0 && i + 1 < argc) mha64_sidecar_out = argv[++i];
+        else if (strcmp(argv[i], "--transcode-mha64-q4") == 0 && i + 2 < argc) { trans_q4_in = argv[++i]; trans_q4_out = argv[++i]; }
         else if (strcmp(argv[i], "--experts") == 0 && i + 1 < argc) num_experts = atoi(argv[++i]);
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) slice_layers = atoi(argv[++i]);
@@ -2286,6 +2503,12 @@ int main(int argc, char **argv) {
             else if (strcmp(m, "dsv4pro") == 0) model_kind = JOLT_MODEL_DSV4_PRO;
             else model_kind = JOLT_MODEL_DSV41_FLASH;
         }
+    }
+    if (trans_q4_in && trans_q4_out) {
+        return transcode_mha64_q8_to_q4(trans_q4_in, trans_q4_out);
+    }
+    if (mha64_sidecar_out) {
+        return pack_mha64_sidecar_only(mha64_sidecar_out, from_st, (slice_layers > 0) ? slice_layers : 40);
     }
     if (use_v5) {
         double t0_v5 = now_ms();

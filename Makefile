@@ -55,6 +55,10 @@ bin/pulsar: $(PULSAR_SRCS) $(PULSAR_DIR)/src/pulsar_cli.c
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -I$(PULSAR_DIR)/include $(PULSAR_SRCS) $(PULSAR_DIR)/src/pulsar_cli.c -o $@
 
+bin/dsv41_warmpack2: engines/jolt_dsv41/dsv41_warmpack2.c engines/jolt_dsv41/dsv41_warmpack.h engines/jolt_dsv41/dsv41_hwm1_state_table.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -Iengines/jolt_dsv41 engines/jolt_dsv41/dsv41_warmpack2.c -lpthread -lm -o $@
+
 bin/dsv41_sc100m_cpu: engines/jolt_dsv41/dsv41_swarmchamber_100m_cpu_ref.c engines/jolt_dsv41/dsv41_swarmchamber_100m_core.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Iengines/jolt_dsv41 engines/jolt_dsv41/dsv41_swarmchamber_100m_cpu_ref.c -o $@
@@ -78,6 +82,7 @@ bin/kimi_k31_nvme_warmer: engines/jolt_pulsar_kimi/kimi_k31/kimi_k31_nvme_warmer
 cuda: bin/hyperfactored_v3_f1_f5_sm86 \
       bin/qwen4_swarm_cuda \
       bin/test_hwm1_n2_mlora \
+      bin/dsv41_gpu_session \
       bin/dsv41_swarmchamber_100m_sm75_sm86 \
       bin/qwen4_jolt_sc100m_sm75_sm86 \
       bin/kimi_k31_session
@@ -101,6 +106,18 @@ bin/qwen4_swarm_cuda: engines/qwen4_1t/qwen4_swarm_cuda.cu engines/qwen4_1t/kv_c
 bin/test_hwm1_n2_mlora: engines/qwen4_1t/test_hwm1_n2_mlora.cu engines/qwen4_1t/hwm1_n2_mlora.cuh
 	@mkdir -p bin
 	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -arch=$(CUDA_ARCH) --fmad=false -Iengines/qwen4_1t $< -lm -o $@
+
+bin/dsv41_cpu_avx2_local.o: engines/jolt_dsv41/dsv41_cpu_avx2_local.c engines/jolt_dsv41/dsv41_cpu_avx2_local.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -mavx2 -Iengines/jolt_dsv41 -c $< -o $@
+
+bin/dsv41_iouring_merlin.o: engines/jolt_dsv41/dsv41_iouring_merlin.c engines/jolt_dsv41/dsv41_iouring_merlin.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -Iengines/jolt_dsv41 -c $< -o $@
+
+bin/dsv41_gpu_session: engines/jolt_dsv41/dsv41_gpu_session.cu engines/jolt_dsv41/dsv41_gpu_session.h engines/jolt_dsv41/dsv41_hwm1_state_table.h engines/jolt_dsv41/dsv41_warmpack.h bin/dsv41_cpu_avx2_local.o bin/dsv41_iouring_merlin.o
+	@mkdir -p bin
+	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 --fmad=false -Iengines/jolt_dsv41 $< bin/dsv41_cpu_avx2_local.o bin/dsv41_iouring_merlin.o -Xlinker -lpthread -lm -o $@
 
 bin/dsv41_swarmchamber_100m_sm75_sm86: engines/jolt_dsv41/dsv41_swarmchamber_100m_sm75_sm86.cu engines/jolt_dsv41/dsv41_swarmchamber_100m_core.h
 	@mkdir -p bin

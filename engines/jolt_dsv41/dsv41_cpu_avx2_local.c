@@ -6,8 +6,11 @@
  * Compiled in its own C11 TU with `-O3 -mavx2 -mfma -Wall -Wextra -Werror`.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <immintrin.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,13 +167,20 @@ void dsv41_cpu_avx2_q2ss_gemv_slice(const uint8_t *mat,
 #endif
 }
 
+static int avx2_verify_alloc_cold(int nblks, int rows, Dsv41Avx2ActBlk **ox, float **oa, float **or_) {
+    *ox = NULL; *oa = NULL; *or_ = NULL;
+    if (posix_memalign((void **)ox, 32, (size_t)nblks * sizeof(Dsv41Avx2ActBlk)) != 0) return -1;
+    *oa  = (float *)malloc((size_t)rows * sizeof(float));
+    *or_ = (float *)malloc((size_t)rows * sizeof(float));
+    if (!*oa || !*or_) { free(*ox); free(*oa); free(*or_); *ox = NULL; *oa = NULL; *or_ = NULL; return -1; }
+    return 0;
+}
+
 double dsv41_cpu_avx2_verify_parity(const uint8_t *mat, const float *x, int rows, int cols) {
     const int nblks = cols >> 8;
     Dsv41Avx2ActBlk *x_blks = NULL;
-    if (posix_memalign((void **)&x_blks, 32, (size_t)nblks * sizeof(Dsv41Avx2ActBlk)) != 0) return 0.0;
-    float *y_avx = (float *)malloc((size_t)rows * sizeof(float));
-    float *y_ref = (float *)malloc((size_t)rows * sizeof(float));
-    if (!y_avx || !y_ref) { free(x_blks); free(y_avx); free(y_ref); return 0.0; }
+    float *y_avx = NULL, *y_ref = NULL;
+    if (avx2_verify_alloc_cold(nblks, rows, &x_blks, &y_avx, &y_ref) != 0) return 0.0;
 
     dsv41_cpu_avx2_quantize_x(x, x_blks, cols);
     dsv41_cpu_avx2_q2ss_gemv_slice(mat, x_blks, y_avx, 0, rows, cols);
@@ -244,14 +254,9 @@ static void imp5_insert_and_coalesce(Dsv41ArenaLru3Tier *a, uint32_t start, uint
     }
 }
 
-int dsv41_arena_lru_init(Dsv41ArenaLru3Tier *a, uint32_t ram_slots, uint32_t vram_slots, uint32_t extent_bytes) {
-    memset(a, 0, sizeof(*a));
-    a->ram_slot_cap   = ram_slots;
-    a->vram_slot_cap  = vram_slots;
-    a->extent_bytes   = extent_bytes;
-    a->ram_slab_bytes = (size_t)ram_slots * (size_t)extent_bytes;
+static int arena_lru_alloc_cold(Dsv41ArenaLru3Tier *a, uint32_t ram_slots, uint32_t vram_slots) {
     if (posix_memalign((void **)&a->ram_slab_base, 4096, a->ram_slab_bytes) != 0) return -1;
-    memset(a->ram_slab_base, 0, a->ram_slab_bytes); /* Fault pages up-front -> flat PeakRSS! */
+    memset(a->ram_slab_base, 0, a->ram_slab_bytes);
     a->ram_slot_owner  = (uint32_t *)malloc((size_t)ram_slots * sizeof(uint32_t));
     a->ram_slot_epoch  = (uint32_t *)calloc((size_t)ram_slots, sizeof(uint32_t));
     a->vram_slot_owner = (uint32_t *)malloc((size_t)vram_slots * sizeof(uint32_t));
@@ -263,6 +268,16 @@ int dsv41_arena_lru_init(Dsv41ArenaLru3Tier *a, uint32_t ram_slots, uint32_t vra
         dsv41_arena_lru_destroy(a);
         return -2;
     }
+    return 0;
+}
+
+int dsv41_arena_lru_init(Dsv41ArenaLru3Tier *a, uint32_t ram_slots, uint32_t vram_slots, uint32_t extent_bytes) {
+    memset(a, 0, sizeof(*a));
+    a->ram_slot_cap   = ram_slots;
+    a->vram_slot_cap  = vram_slots;
+    a->extent_bytes   = extent_bytes;
+    a->ram_slab_bytes = (size_t)ram_slots * (size_t)extent_bytes;
+    if (arena_lru_alloc_cold(a, ram_slots, vram_slots) != 0) return -1;
     for (uint32_t i = 0; i < ram_slots; i++) a->ram_slot_owner[i] = 0xFFFFFFFFU;
     for (uint32_t i = 0; i < vram_slots; i++) a->vram_slot_owner[i] = 0xFFFFFFFFU;
     a->free_spans[0].start = 0U;
@@ -376,4 +391,757 @@ int dsv41_arena_run_240_wave_proof(uint32_t ram_slots, uint32_t vram_slots, uint
 
     dsv41_arena_lru_destroy(&arena);
     return out_rcpt->ok ? 0 : -3;
+}
+
+/* ============================================================================
+ * Wave DS-S3: 5-Core Condvar-Sleeping AVX2 Exact MXFP4 Cold-Expert Pool
+ *   - Pins workers to physical cores 1..5 (leaving Core 0 free for CUDA driver)
+ *   - Zero busy-spin (_mm_pause/sched_yield banned): pure pthread_cond_wait
+ *   - Zero hot malloc: fixed pre-allocated scratchpads
+ *   - Zero FMA (-ffp-contract=off): AVX2 vpshufb + vpmaddubsw + vpmaddwd!
+ * ============================================================================ */
+
+#define DSV41_MXFP4_MAX_WORKERS 8
+#define DSV41_MXFP4_MAX_H       5120
+#define DSV41_MXFP4_MAX_I       2304
+#define DSV41_MXFP4_MAX_EXP     6
+#define DSV41_MXFP4_MAX_BATCH   8
+
+static inline float cpu_ue8m0_sc(uint8_t e) {
+    if (e == 0U) return 1.17549435e-38f;
+    uint32_t u = ((uint32_t)e) << 23;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void quantize_x_b32_q8(const float *x, int n, int8_t *out_q8, float *out_sc) {
+    const int nblk = n >> 5;
+    for (int b = 0; b < nblk; b++) {
+        const float *xp = x + (b << 5);
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float av = fabsf(xp[j]);
+            if (av > amax) amax = av;
+        }
+        float sc = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        out_sc[b] = sc;
+        int8_t *dst = out_q8 + (b << 5);
+        for (int j = 0; j < 32; j++) {
+            int q = (int)lrintf(xp[j] * inv);
+            if (q < -127) q = -127; else if (q > 127) q = 127;
+            dst[j] = (int8_t)q;
+        }
+    }
+}
+
+#ifdef __AVX2__
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, sh);
+    return _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(sh, s2)));
+}
+#endif
+
+/* Exact AVX2 dot over 1 row of MXFP4 [cols] against per-32 Q8 activation (hoisted hsum, prefetch, 0 FMA!) */
+static float avx2_mxfp4_row_dot(const uint8_t *w_row, const uint8_t *s_row,
+                                const int8_t *x_q8, const float *x_sc, int cols) {
+    const int nblk = cols >> 5;
+#ifdef __AVX2__
+    const __m128i lut_s8_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i lut_ab_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0,  1,  2,  3,  4,  6,  8,  12);
+    const __m256i lut_s8  = _mm256_broadcastsi128_si256(lut_s8_128);
+    const __m256i lut_ab  = _mm256_broadcastsi128_si256(lut_ab_128);
+    const __m128i mask0f_128 = _mm_set1_epi8(0x0F);
+    const __m256i ones16  = _mm256_set1_epi16(1);
+    __m256 vacc = _mm256_setzero_ps();
+
+    for (int b = 0; b < nblk; b++) {
+        _mm_prefetch((const char *)(w_row + ((b + 4) << 4)), _MM_HINT_T0);
+        float sc_tot = 0.5f * cpu_ue8m0_sc(s_row[b]) * x_sc[b];
+        __m128i p16 = _mm_loadu_si128((const __m128i *)(w_row + (b << 4)));
+        __m128i lo  = _mm_and_si128(p16, mask0f_128);
+        __m128i hi  = _mm_and_si128(_mm_srli_epi16(p16, 4), mask0f_128);
+        __m128i n_lo = _mm_unpacklo_epi8(lo, hi);
+        __m128i n_hi = _mm_unpackhi_epi8(lo, hi);
+        __m256i nibs = _mm256_inserti128_si256(_mm256_castsi128_si256(n_lo), n_hi, 1);
+
+        __m256i ws = _mm256_shuffle_epi8(lut_s8, nibs);
+        __m256i wa = _mm256_shuffle_epi8(lut_ab, nibs);
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(x_q8 + (b << 5)));
+        __m256i xs = _mm256_sign_epi8(xv, ws);
+        __m256i p16v = _mm256_maddubs_epi16(wa, xs);
+        __m256i s32v = _mm256_madd_epi16(p16v, ones16);
+        vacc = _mm256_add_ps(vacc, _mm256_mul_ps(_mm256_cvtepi32_ps(s32v), _mm256_set1_ps(sc_tot)));
+    }
+    return hsum256_ps(vacc);
+#else
+    float acc = 0.0f;
+    for (int b = 0; b < nblk; b++) {
+        float sc_tot = 0.5f * cpu_ue8m0_sc(s_row[b]) * x_sc[b];
+        if (sc_tot == 0.0f) continue;
+        const uint8_t *pb = w_row + (b << 4);
+        const int8_t  *xb = x_q8 + (b << 5);
+        int32_t d = 0;
+        for (int j = 0; j < 16; j++) {
+            uint8_t v = pb[j];
+            uint32_t n0 = v & 0x0FU, n1 = v >> 4;
+            int32_t m0 = (int32_t)(n0 & 7U), m1 = (int32_t)(n1 & 7U);
+            int32_t w0 = (m0 <= 4) ? m0 : ((m0 == 5) ? 6 : ((m0 == 6) ? 8 : 12));
+            int32_t w1 = (m1 <= 4) ? m1 : ((m1 == 5) ? 6 : ((m1 == 6) ? 8 : 12));
+            if (n0 & 8U) w0 = -w0;
+            if (n1 & 8U) w1 = -w1;
+            d += w0 * (int32_t)xb[j * 2] + w1 * (int32_t)xb[j * 2 + 1];
+        }
+        acc += (float)d * sc_tot;
+    }
+    return acc;
+#endif
+}
+
+/* Fused dual-row AVX2 dot for gate (w1) + up (w3) sharing ONE x_q8 load & hoisted hsum (0 FMA!) */
+static void avx2_mxfp4_dual_row_dot(const uint8_t *w1_row, const uint8_t *s1_row,
+                                    const uint8_t *w3_row, const uint8_t *s3_row,
+                                    const int8_t *x_q8, const float *x_sc, int cols,
+                                    float *out1, float *out3) {
+#ifdef __AVX2__
+    const int nblk = cols >> 5;
+    const __m128i lut_s8_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i lut_ab_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0,  1,  2,  3,  4,  6,  8,  12);
+    const __m256i lut_s8  = _mm256_broadcastsi128_si256(lut_s8_128);
+    const __m256i lut_ab  = _mm256_broadcastsi128_si256(lut_ab_128);
+    const __m128i mask0f_128 = _mm_set1_epi8(0x0F);
+    const __m256i ones16  = _mm256_set1_epi16(1);
+    __m256 vacc1 = _mm256_setzero_ps();
+    __m256 vacc3 = _mm256_setzero_ps();
+
+    for (int b = 0; b < nblk; b++) {
+        _mm_prefetch((const char *)(w1_row + ((b + 4) << 4)), _MM_HINT_T0);
+        _mm_prefetch((const char *)(w3_row + ((b + 4) << 4)), _MM_HINT_T0);
+        float xsb = 0.5f * x_sc[b];
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(x_q8 + (b << 5)));
+
+        __m128i p1 = _mm_loadu_si128((const __m128i *)(w1_row + (b << 4)));
+        __m128i l1 = _mm_and_si128(p1, mask0f_128);
+        __m128i h1 = _mm_and_si128(_mm_srli_epi16(p1, 4), mask0f_128);
+        __m256i n1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l1, h1)), _mm_unpackhi_epi8(l1, h1), 1);
+        __m256i s32_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_ab, n1),
+                                                                _mm256_sign_epi8(xv, _mm256_shuffle_epi8(lut_s8, n1))), ones16);
+        vacc1 = _mm256_add_ps(vacc1, _mm256_mul_ps(_mm256_cvtepi32_ps(s32_1), _mm256_set1_ps(xsb * cpu_ue8m0_sc(s1_row[b]))));
+
+        __m128i p3 = _mm_loadu_si128((const __m128i *)(w3_row + (b << 4)));
+        __m128i l3 = _mm_and_si128(p3, mask0f_128);
+        __m128i h3 = _mm_and_si128(_mm_srli_epi16(p3, 4), mask0f_128);
+        __m256i n3 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l3, h3)), _mm_unpackhi_epi8(l3, h3), 1);
+        __m256i s32_3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_ab, n3),
+                                                                _mm256_sign_epi8(xv, _mm256_shuffle_epi8(lut_s8, n3))), ones16);
+        vacc3 = _mm256_add_ps(vacc3, _mm256_mul_ps(_mm256_cvtepi32_ps(s32_3), _mm256_set1_ps(xsb * cpu_ue8m0_sc(s3_row[b]))));
+    }
+    *out1 = hsum256_ps(vacc1);
+    *out3 = hsum256_ps(vacc3);
+#else
+    *out1 = avx2_mxfp4_row_dot(w1_row, s1_row, x_q8, x_sc, cols);
+    *out3 = avx2_mxfp4_row_dot(w3_row, s3_row, x_q8, x_sc, cols);
+#endif
+}
+
+typedef struct {
+    pthread_mutex_t mtx;
+    pthread_cond_t  cv_work;
+    pthread_cond_t  cv_done;
+    pthread_t       threads[DSV41_MXFP4_MAX_WORKERS];
+    int             n_workers;
+    int             initialized;
+    int             shutdown;
+    uint64_t        gen;
+    int             active_rem;
+    int             stage; /* 1..4 legacy, 5 = 1-barrier work-stealing dedup layer */
+    const uint8_t  *exp_ptrs[DSV41_MXFP4_MAX_EXP];
+    float           route_w[DSV41_MXFP4_MAX_EXP];
+    int             n_experts;
+    int             batch_n;
+    const uint8_t  *batch_exp;
+    float           batch_rw[DSV41_MXFP4_MAX_BATCH];
+    const Dsv41DedupExpTask *dedup_tasks;
+    int             dedup_n;
+    int             dedup_ntoks;
+    int             dedup_next;
+    int             H;
+    int             I;
+    int8_t         *x_q8;        /* [MAX_BATCH * MAX_H] */
+    float          *x_sc;        /* [MAX_BATCH * (MAX_H / 32)] */
+    float          *mid_f32;     /* [MAX_BATCH * MAX_I] */
+    int8_t         *mid_q8;      /* [MAX_BATCH * MAX_I] */
+    float          *mid_sc;      /* [MAX_BATCH * (MAX_I / 32)] */
+    float          *thr_mid_f32; /* [MAX_WORKERS * MAX_BATCH * MAX_I] */
+    int8_t         *thr_mid_q8;  /* [MAX_WORKERS * MAX_BATCH * MAX_I] */
+    float          *thr_mid_sc;  /* [MAX_WORKERS * MAX_BATCH * (MAX_I / 32)] */
+    float          *thr_out;     /* [MAX_WORKERS * MAX_BATCH * MAX_H] */
+    float          *out_ffn;
+} Dsv41Mxfp4CpuPool;
+
+static Dsv41Mxfp4CpuPool g_mxfp4_pool;
+
+static void mxfp4_worker_exec(int tid) {
+    Dsv41Mxfp4CpuPool *p = &g_mxfp4_pool;
+    const size_t W_B = (size_t)p->I * (size_t)(p->H >> 1);
+    const size_t S_B = (size_t)p->I * (size_t)(p->H >> 5);
+    const int nw = p->n_workers;
+    if (p->stage == 1) {
+        const int r0 = (p->I * tid) / nw;
+        const int r1 = (p->I * (tid + 1)) / nw;
+        const size_t wr = (size_t)(p->H >> 1);
+        const size_t sr = (size_t)(p->H >> 5);
+        for (int k = 0; k < p->n_experts; k++) {
+            const uint8_t *base = p->exp_ptrs[k];
+            const uint8_t *w1 = base;
+            const uint8_t *s1 = w1 + W_B;
+            const uint8_t *w3 = s1 + S_B;
+            const uint8_t *s3 = w3 + W_B;
+            for (int r = r0; r < r1; r++) {
+                float a1 = 0.0f, a3 = 0.0f;
+                avx2_mxfp4_dual_row_dot(w1 + (size_t)r * wr, s1 + (size_t)r * sr,
+                                        w3 + (size_t)r * wr, s3 + (size_t)r * sr,
+                                        p->x_q8, p->x_sc, p->H, &a1, &a3);
+                if (a1 > 10.0f) a1 = 10.0f;
+                if (a3 > 10.0f) a3 = 10.0f; else if (a3 < -10.0f) a3 = -10.0f;
+                p->mid_f32[k * DSV41_MXFP4_MAX_I + r] = (a1 / (1.0f + expf(-a1))) * a3;
+            }
+        }
+    } else if (p->stage == 2) {
+        const int r0 = (p->H * tid) / nw;
+        const int r1 = (p->H * (tid + 1)) / nw;
+        const size_t wr = (size_t)(p->I >> 1);
+        const size_t sr = (size_t)(p->I >> 5);
+        for (int r = r0; r < r1; r++) {
+            float sum = 0.0f;
+            for (int k = 0; k < p->n_experts; k++) {
+                const uint8_t *w2 = p->exp_ptrs[k] + 2U * (W_B + S_B);
+                const uint8_t *s2 = w2 + W_B;
+                float d2 = avx2_mxfp4_row_dot(w2 + (size_t)r * wr, s2 + (size_t)r * sr,
+                                              p->mid_q8 + k * DSV41_MXFP4_MAX_I,
+                                              p->mid_sc + k * (DSV41_MXFP4_MAX_I / 32), p->I);
+                sum += p->route_w[k] * d2;
+            }
+            p->out_ffn[r] += sum;
+        }
+    } else if (p->stage == 3) {
+        /* Batched B=1..8 Gate+Up+SwiGLU: reads w1/w3 ONCE from DDR4 across all B tokens! */
+        const int r0 = (p->I * tid) / nw;
+        const int r1 = (p->I * (tid + 1)) / nw;
+        const size_t wr = (size_t)(p->H >> 1);
+        const size_t sr = (size_t)(p->H >> 5);
+        const uint8_t *w1 = p->batch_exp;
+        const uint8_t *s1 = w1 + W_B;
+        const uint8_t *w3 = s1 + S_B;
+        const uint8_t *s3 = w3 + W_B;
+        const int B = p->batch_n;
+        const int nblk = p->H >> 5;
+#ifdef __AVX2__
+        const __m128i lut_s8_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i lut_ab_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0,  1,  2,  3,  4,  6,  8,  12);
+        const __m256i lut_s8  = _mm256_broadcastsi128_si256(lut_s8_128);
+        const __m256i lut_ab  = _mm256_broadcastsi128_si256(lut_ab_128);
+        const __m128i mask0f  = _mm_set1_epi8(0x0F);
+        const __m256i ones16  = _mm256_set1_epi16(1);
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *w1r = w1 + (size_t)r * wr, *s1r = s1 + (size_t)r * sr;
+            const uint8_t *w3r = w3 + (size_t)r * wr, *s3r = s3 + (size_t)r * sr;
+            __m256 va1[DSV41_MXFP4_MAX_BATCH], va3[DSV41_MXFP4_MAX_BATCH];
+            for (int t = 0; t < B; t++) { va1[t] = _mm256_setzero_ps(); va3[t] = _mm256_setzero_ps(); }
+            for (int b = 0; b < nblk; b++) {
+                _mm_prefetch((const char *)(w1r + ((b + 4) << 4)), _MM_HINT_T0);
+                _mm_prefetch((const char *)(w3r + ((b + 4) << 4)), _MM_HINT_T0);
+                float ws1 = 0.5f * cpu_ue8m0_sc(s1r[b]);
+                float ws3 = 0.5f * cpu_ue8m0_sc(s3r[b]);
+                __m128i p1 = _mm_loadu_si128((const __m128i *)(w1r + (b << 4)));
+                __m128i l1 = _mm_and_si128(p1, mask0f), h1 = _mm_and_si128(_mm_srli_epi16(p1, 4), mask0f);
+                __m256i n1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l1, h1)), _mm_unpackhi_epi8(l1, h1), 1);
+                __m256i w1s = _mm256_shuffle_epi8(lut_s8, n1), w1a = _mm256_shuffle_epi8(lut_ab, n1);
+
+                __m128i p3 = _mm_loadu_si128((const __m128i *)(w3r + (b << 4)));
+                __m128i l3 = _mm_and_si128(p3, mask0f), h3 = _mm_and_si128(_mm_srli_epi16(p3, 4), mask0f);
+                __m256i n3 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l3, h3)), _mm_unpackhi_epi8(l3, h3), 1);
+                __m256i w3s = _mm256_shuffle_epi8(lut_s8, n3), w3a = _mm256_shuffle_epi8(lut_ab, n3);
+
+                for (int t = 0; t < B; t++) {
+                    const int8_t *xb = p->x_q8 + (size_t)t * DSV41_MXFP4_MAX_H + (b << 5);
+                    float xsb = p->x_sc[(size_t)t * (DSV41_MXFP4_MAX_H / 32) + b];
+                    __m256i xv = _mm256_loadu_si256((const __m256i *)xb);
+                    __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1a, _mm256_sign_epi8(xv, w1s)), ones16);
+                    __m256i d3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w3a, _mm256_sign_epi8(xv, w3s)), ones16);
+                    va1[t] = _mm256_add_ps(va1[t], _mm256_mul_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(ws1 * xsb)));
+                    va3[t] = _mm256_add_ps(va3[t], _mm256_mul_ps(_mm256_cvtepi32_ps(d3), _mm256_set1_ps(ws3 * xsb)));
+                }
+            }
+            for (int t = 0; t < B; t++) {
+                float a1 = hsum256_ps(va1[t]);
+                float a3 = hsum256_ps(va3[t]);
+                if (a1 > 10.0f) a1 = 10.0f;
+                if (a3 > 10.0f) a3 = 10.0f; else if (a3 < -10.0f) a3 = -10.0f;
+                p->mid_f32[t * DSV41_MXFP4_MAX_I + r] = (a1 / (1.0f + expf(-a1))) * a3;
+            }
+        }
+#else
+        for (int t = 0; t < B; t++) {
+            for (int r = r0; r < r1; r++) {
+                float a1 = avx2_mxfp4_row_dot(w1 + (size_t)r * wr, s1 + (size_t)r * sr,
+                                              p->x_q8 + t * DSV41_MXFP4_MAX_H, p->x_sc + t * (DSV41_MXFP4_MAX_H / 32), p->H);
+                float a3 = avx2_mxfp4_row_dot(w3 + (size_t)r * wr, s3 + (size_t)r * sr,
+                                              p->x_q8 + t * DSV41_MXFP4_MAX_H, p->x_sc + t * (DSV41_MXFP4_MAX_H / 32), p->H);
+                if (a1 > 10.0f) a1 = 10.0f;
+                if (a3 > 10.0f) a3 = 10.0f; else if (a3 < -10.0f) a3 = -10.0f;
+                p->mid_f32[t * DSV41_MXFP4_MAX_I + r] = (a1 / (1.0f + expf(-a1))) * a3;
+            }
+        }
+#endif
+    } else if (p->stage == 4) {
+        /* Batched B=1..8 Down+Accum: reads w2 ONCE from DDR4 across all B tokens! */
+        const int r0 = (p->H * tid) / nw;
+        const int r1 = (p->H * (tid + 1)) / nw;
+        const size_t wr = (size_t)(p->I >> 1);
+        const size_t sr = (size_t)(p->I >> 5);
+        const uint8_t *w2 = p->batch_exp + 2U * (W_B + S_B);
+        const uint8_t *s2 = w2 + W_B;
+        const int B = p->batch_n;
+        const int nblk = p->I >> 5;
+#ifdef __AVX2__
+        const __m128i lut_s8_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i lut_ab_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0,  1,  2,  3,  4,  6,  8,  12);
+        const __m256i lut_s8  = _mm256_broadcastsi128_si256(lut_s8_128);
+        const __m256i lut_ab  = _mm256_broadcastsi128_si256(lut_ab_128);
+        const __m128i mask0f  = _mm_set1_epi8(0x0F);
+        const __m256i ones16  = _mm256_set1_epi16(1);
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *w2r = w2 + (size_t)r * wr, *s2r = s2 + (size_t)r * sr;
+            __m256 va2[DSV41_MXFP4_MAX_BATCH];
+            for (int t = 0; t < B; t++) va2[t] = _mm256_setzero_ps();
+            for (int b = 0; b < nblk; b++) {
+                _mm_prefetch((const char *)(w2r + ((b + 4) << 4)), _MM_HINT_T0);
+                float ws2 = 0.5f * cpu_ue8m0_sc(s2r[b]);
+                __m128i p2 = _mm_loadu_si128((const __m128i *)(w2r + (b << 4)));
+                __m128i l2 = _mm_and_si128(p2, mask0f), h2 = _mm_and_si128(_mm_srli_epi16(p2, 4), mask0f);
+                __m256i n2 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l2, h2)), _mm_unpackhi_epi8(l2, h2), 1);
+                __m256i w2s = _mm256_shuffle_epi8(lut_s8, n2), w2a = _mm256_shuffle_epi8(lut_ab, n2);
+                for (int t = 0; t < B; t++) {
+                    const int8_t *mb = p->mid_q8 + (size_t)t * DSV41_MXFP4_MAX_I + (b << 5);
+                    float msb = p->mid_sc[(size_t)t * (DSV41_MXFP4_MAX_I / 32) + b];
+                    __m256i mv = _mm256_loadu_si256((const __m256i *)mb);
+                    __m256i d2 = _mm256_madd_epi16(_mm256_maddubs_epi16(w2a, _mm256_sign_epi8(mv, w2s)), ones16);
+                    va2[t] = _mm256_add_ps(va2[t], _mm256_mul_ps(_mm256_cvtepi32_ps(d2), _mm256_set1_ps(ws2 * msb)));
+                }
+            }
+            for (int t = 0; t < B; t++) {
+                p->out_ffn[(size_t)t * (size_t)p->H + (size_t)r] += p->batch_rw[t] * hsum256_ps(va2[t]);
+            }
+        }
+#else
+        for (int t = 0; t < B; t++) {
+            for (int r = r0; r < r1; r++) {
+                float d2 = avx2_mxfp4_row_dot(w2 + (size_t)r * wr, s2 + (size_t)r * sr,
+                                              p->mid_q8 + t * DSV41_MXFP4_MAX_I, p->mid_sc + t * (DSV41_MXFP4_MAX_I / 32), p->I);
+                p->out_ffn[(size_t)t * (size_t)p->H + (size_t)r] += p->batch_rw[t] * d2;
+            }
+        }
+#endif
+    } else if (p->stage == 5) {
+        /* 1-Barrier Lock-Free Work-Stealing Dedup Layer: 1 quantize + 1 barrier per 40-layer step! */
+        const int H = p->H, I = p->I, NT = p->dedup_ntoks;
+        const size_t wr_h = (size_t)(H >> 1), sr_h = (size_t)(H >> 5);
+        const size_t wr_i = (size_t)(I >> 1), sr_i = (size_t)(I >> 5);
+        const int nblk_h = H >> 5, nblk_i = I >> 5;
+        float  *my_out  = p->thr_out     + (size_t)tid * (size_t)DSV41_MXFP4_MAX_BATCH * (size_t)DSV41_MXFP4_MAX_H;
+        float  *my_mf32 = p->thr_mid_f32 + (size_t)tid * (size_t)DSV41_MXFP4_MAX_BATCH * (size_t)DSV41_MXFP4_MAX_I;
+        int8_t *my_mq8  = p->thr_mid_q8  + (size_t)tid * (size_t)DSV41_MXFP4_MAX_BATCH * (size_t)DSV41_MXFP4_MAX_I;
+        float  *my_msc  = p->thr_mid_sc  + (size_t)tid * (size_t)DSV41_MXFP4_MAX_BATCH * (size_t)(DSV41_MXFP4_MAX_I / 32);
+        memset(my_out, 0, (size_t)NT * (size_t)H * sizeof(float));
+
+#ifdef __AVX2__
+        const __m128i lut_s8_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i lut_ab_128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0,  1,  2,  3,  4,  6,  8,  12);
+        const __m256i lut_s8 = _mm256_broadcastsi128_si256(lut_s8_128);
+        const __m256i lut_ab = _mm256_broadcastsi128_si256(lut_ab_128);
+        const __m128i mask0f = _mm_set1_epi8(0x0F);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+#endif
+        for (;;) {
+            int u = __atomic_fetch_add(&p->dedup_next, 1, __ATOMIC_RELAXED);
+            if (u >= p->dedup_n) break;
+            const Dsv41DedupExpTask *tk = &p->dedup_tasks[u];
+            const int B = (int)tk->cnt;
+            if (B <= 0 || !tk->exp_ptr) continue;
+            const uint8_t *w1 = tk->exp_ptr, *s1 = w1 + W_B;
+            const uint8_t *w3 = s1 + S_B,    *s3 = w3 + W_B;
+            const uint8_t *w2 = s3 + S_B,    *s2 = w2 + W_B;
+
+            if (B == 1) {
+                const int t0 = (int)tk->tok_idx[0];
+                const float rw0 = tk->route_w[0];
+                const int8_t *xq = p->x_q8 + (size_t)t0 * (size_t)DSV41_MXFP4_MAX_H;
+                const float  *xs = p->x_sc + (size_t)t0 * (size_t)(DSV41_MXFP4_MAX_H / 32);
+                for (int r = 0; r < I; r++) {
+                    float a1 = 0.0f, a3 = 0.0f;
+                    avx2_mxfp4_dual_row_dot(w1 + (size_t)r * wr_h, s1 + (size_t)r * sr_h,
+                                            w3 + (size_t)r * wr_h, s3 + (size_t)r * sr_h, xq, xs, H, &a1, &a3);
+                    if (a1 > 10.0f) a1 = 10.0f;
+                    if (a3 > 10.0f) a3 = 10.0f; else if (a3 < -10.0f) a3 = -10.0f;
+                    my_mf32[r] = (a1 / (1.0f + expf(-a1))) * a3;
+                }
+                quantize_x_b32_q8(my_mf32, I, my_mq8, my_msc);
+                float *dst_y = my_out + (size_t)t0 * (size_t)H;
+                for (int r = 0; r < H; r++) {
+                    dst_y[r] += rw0 * avx2_mxfp4_row_dot(w2 + (size_t)r * wr_i, s2 + (size_t)r * sr_i, my_mq8, my_msc, I);
+                }
+            } else {
+#ifdef __AVX2__
+                for (int r = 0; r < I; r++) {
+                    const uint8_t *w1r = w1 + (size_t)r * wr_h, *s1r = s1 + (size_t)r * sr_h;
+                    const uint8_t *w3r = w3 + (size_t)r * wr_h, *s3r = s3 + (size_t)r * sr_h;
+                    __m256 va1[DSV41_MXFP4_MAX_BATCH], va3[DSV41_MXFP4_MAX_BATCH];
+                    for (int m = 0; m < B; m++) { va1[m] = _mm256_setzero_ps(); va3[m] = _mm256_setzero_ps(); }
+                    for (int b = 0; b < nblk_h; b++) {
+                        _mm_prefetch((const char *)(w1r + ((b + 4) << 4)), _MM_HINT_T0);
+                        _mm_prefetch((const char *)(w3r + ((b + 4) << 4)), _MM_HINT_T0);
+                        float ws1 = 0.5f * cpu_ue8m0_sc(s1r[b]);
+                        float ws3 = 0.5f * cpu_ue8m0_sc(s3r[b]);
+                        __m128i p1 = _mm_loadu_si128((const __m128i *)(w1r + (b << 4)));
+                        __m128i l1 = _mm_and_si128(p1, mask0f), h1 = _mm_and_si128(_mm_srli_epi16(p1, 4), mask0f);
+                        __m256i n1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l1, h1)), _mm_unpackhi_epi8(l1, h1), 1);
+                        __m256i w1s = _mm256_shuffle_epi8(lut_s8, n1), w1a = _mm256_shuffle_epi8(lut_ab, n1);
+
+                        __m128i p3 = _mm_loadu_si128((const __m128i *)(w3r + (b << 4)));
+                        __m128i l3 = _mm_and_si128(p3, mask0f), h3 = _mm_and_si128(_mm_srli_epi16(p3, 4), mask0f);
+                        __m256i n3 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l3, h3)), _mm_unpackhi_epi8(l3, h3), 1);
+                        __m256i w3s = _mm256_shuffle_epi8(lut_s8, n3), w3a = _mm256_shuffle_epi8(lut_ab, n3);
+                        for (int m = 0; m < B; m++) {
+                            int t_i = (int)tk->tok_idx[m];
+                            const int8_t *xb = p->x_q8 + (size_t)t_i * (size_t)DSV41_MXFP4_MAX_H + (b << 5);
+                            float xsb = p->x_sc[(size_t)t_i * (size_t)(DSV41_MXFP4_MAX_H / 32) + b];
+                            __m256i xv = _mm256_loadu_si256((const __m256i *)xb);
+                            __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1a, _mm256_sign_epi8(xv, w1s)), ones16);
+                            __m256i d3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w3a, _mm256_sign_epi8(xv, w3s)), ones16);
+                            va1[m] = _mm256_add_ps(va1[m], _mm256_mul_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(ws1 * xsb)));
+                            va3[m] = _mm256_add_ps(va3[m], _mm256_mul_ps(_mm256_cvtepi32_ps(d3), _mm256_set1_ps(ws3 * xsb)));
+                        }
+                    }
+                    for (int m = 0; m < B; m++) {
+                        float a1 = hsum256_ps(va1[m]);
+                        float a3 = hsum256_ps(va3[m]);
+                        if (a1 > 10.0f) a1 = 10.0f;
+                        if (a3 > 10.0f) a3 = 10.0f; else if (a3 < -10.0f) a3 = -10.0f;
+                        my_mf32[(size_t)m * (size_t)DSV41_MXFP4_MAX_I + (size_t)r] = (a1 / (1.0f + expf(-a1))) * a3;
+                    }
+                }
+                for (int m = 0; m < B; m++) {
+                    quantize_x_b32_q8(my_mf32 + (size_t)m * (size_t)DSV41_MXFP4_MAX_I, I,
+                                      my_mq8  + (size_t)m * (size_t)DSV41_MXFP4_MAX_I,
+                                      my_msc  + (size_t)m * (size_t)(DSV41_MXFP4_MAX_I / 32));
+                }
+                for (int r = 0; r < H; r++) {
+                    const uint8_t *w2r = w2 + (size_t)r * wr_i, *s2r = s2 + (size_t)r * sr_i;
+                    __m256 va2[DSV41_MXFP4_MAX_BATCH];
+                    for (int m = 0; m < B; m++) va2[m] = _mm256_setzero_ps();
+                    for (int b = 0; b < nblk_i; b++) {
+                        _mm_prefetch((const char *)(w2r + ((b + 4) << 4)), _MM_HINT_T0);
+                        float ws2 = 0.5f * cpu_ue8m0_sc(s2r[b]);
+                        __m128i p2 = _mm_loadu_si128((const __m128i *)(w2r + (b << 4)));
+                        __m128i l2 = _mm_and_si128(p2, mask0f), h2 = _mm_and_si128(_mm_srli_epi16(p2, 4), mask0f);
+                        __m256i n2 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l2, h2)), _mm_unpackhi_epi8(l2, h2), 1);
+                        __m256i w2s = _mm256_shuffle_epi8(lut_s8, n2), w2a = _mm256_shuffle_epi8(lut_ab, n2);
+                        for (int m = 0; m < B; m++) {
+                            const int8_t *mb = my_mq8 + (size_t)m * (size_t)DSV41_MXFP4_MAX_I + (b << 5);
+                            float msb = my_msc[(size_t)m * (size_t)(DSV41_MXFP4_MAX_I / 32) + b];
+                            __m256i mv = _mm256_loadu_si256((const __m256i *)mb);
+                            __m256i d2 = _mm256_madd_epi16(_mm256_maddubs_epi16(w2a, _mm256_sign_epi8(mv, w2s)), ones16);
+                            va2[m] = _mm256_add_ps(va2[m], _mm256_mul_ps(_mm256_cvtepi32_ps(d2), _mm256_set1_ps(ws2 * msb)));
+                        }
+                    }
+                    for (int m = 0; m < B; m++) {
+                        int t_i = (int)tk->tok_idx[m];
+                        my_out[(size_t)t_i * (size_t)H + (size_t)r] += tk->route_w[m] * hsum256_ps(va2[m]);
+                    }
+                }
+#else
+                for (int m = 0; m < B; m++) {
+                    int t_i = (int)tk->tok_idx[m];
+                    const int8_t *xq = p->x_q8 + (size_t)t_i * (size_t)DSV41_MXFP4_MAX_H;
+                    const float  *xs = p->x_sc + (size_t)t_i * (size_t)(DSV41_MXFP4_MAX_H / 32);
+                    for (int r = 0; r < I; r++) {
+                        float a1 = avx2_mxfp4_row_dot(w1 + (size_t)r * wr_h, s1 + (size_t)r * sr_h, xq, xs, H);
+                        float a3 = avx2_mxfp4_row_dot(w3 + (size_t)r * wr_h, s3 + (size_t)r * sr_h, xq, xs, H);
+                        if (a1 > 10.0f) a1 = 10.0f;
+                        if (a3 > 10.0f) a3 = 10.0f; else if (a3 < -10.0f) a3 = -10.0f;
+                        my_mf32[r] = (a1 / (1.0f + expf(-a1))) * a3;
+                    }
+                    quantize_x_b32_q8(my_mf32, I, my_mq8, my_msc);
+                    float *dst_y = my_out + (size_t)t_i * (size_t)H;
+                    for (int r = 0; r < H; r++) {
+                        dst_y[r] += tk->route_w[m] * avx2_mxfp4_row_dot(w2 + (size_t)r * wr_i, s2 + (size_t)r * sr_i, my_mq8, my_msc, I);
+                    }
+                }
+#endif
+            }
+        }
+    }
+}
+
+static void *mxfp4_worker_main(void *arg) {
+    int tid = (int)(intptr_t)arg;
+#ifdef __linux__
+    /* Pin to physical cores 1..5, leaving Core 0 completely free for CUDA driver! */
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(1 + (tid % 5), &cs);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+#endif
+    uint64_t seen = 0ULL;
+    for (;;) {
+        pthread_mutex_lock(&g_mxfp4_pool.mtx);
+        while (!g_mxfp4_pool.shutdown && g_mxfp4_pool.gen == seen) {
+            pthread_cond_wait(&g_mxfp4_pool.cv_work, &g_mxfp4_pool.mtx);
+        }
+        if (g_mxfp4_pool.shutdown) {
+            pthread_mutex_unlock(&g_mxfp4_pool.mtx);
+            return NULL;
+        }
+        seen = g_mxfp4_pool.gen;
+        pthread_mutex_unlock(&g_mxfp4_pool.mtx);
+
+        mxfp4_worker_exec(tid);
+
+        pthread_mutex_lock(&g_mxfp4_pool.mtx);
+        g_mxfp4_pool.active_rem--;
+        if (g_mxfp4_pool.active_rem == 0) pthread_cond_signal(&g_mxfp4_pool.cv_done);
+        pthread_mutex_unlock(&g_mxfp4_pool.mtx);
+    }
+}
+
+static void mxfp4_pool_alloc_cold(void) {
+    g_mxfp4_pool.x_q8        = (int8_t *)calloc(DSV41_MXFP4_MAX_BATCH * DSV41_MXFP4_MAX_H, 1);
+    g_mxfp4_pool.x_sc        = (float  *)calloc(DSV41_MXFP4_MAX_BATCH * (DSV41_MXFP4_MAX_H / 32), sizeof(float));
+    g_mxfp4_pool.mid_f32     = (float  *)calloc(DSV41_MXFP4_MAX_BATCH * DSV41_MXFP4_MAX_I, sizeof(float));
+    g_mxfp4_pool.mid_q8      = (int8_t *)calloc(DSV41_MXFP4_MAX_BATCH * DSV41_MXFP4_MAX_I, 1);
+    g_mxfp4_pool.mid_sc      = (float  *)calloc(DSV41_MXFP4_MAX_BATCH * (DSV41_MXFP4_MAX_I / 32), sizeof(float));
+    g_mxfp4_pool.thr_mid_f32 = (float  *)calloc(DSV41_MXFP4_MAX_WORKERS * DSV41_MXFP4_MAX_BATCH * DSV41_MXFP4_MAX_I, sizeof(float));
+    g_mxfp4_pool.thr_mid_q8  = (int8_t *)calloc(DSV41_MXFP4_MAX_WORKERS * DSV41_MXFP4_MAX_BATCH * DSV41_MXFP4_MAX_I, 1);
+    g_mxfp4_pool.thr_mid_sc  = (float  *)calloc(DSV41_MXFP4_MAX_WORKERS * DSV41_MXFP4_MAX_BATCH * (DSV41_MXFP4_MAX_I / 32), sizeof(float));
+    g_mxfp4_pool.thr_out     = (float  *)calloc(DSV41_MXFP4_MAX_WORKERS * DSV41_MXFP4_MAX_BATCH * DSV41_MXFP4_MAX_H, sizeof(float));
+}
+
+int dsv41_cpu_mxfp4_pool_init(int n_threads) {
+    if (g_mxfp4_pool.initialized) return 0;
+    memset(&g_mxfp4_pool, 0, sizeof(g_mxfp4_pool));
+    if (n_threads < 1) n_threads = 5;
+    if (n_threads > DSV41_MXFP4_MAX_WORKERS) n_threads = DSV41_MXFP4_MAX_WORKERS;
+    g_mxfp4_pool.n_workers = n_threads;
+    mxfp4_pool_alloc_cold();
+    pthread_mutex_init(&g_mxfp4_pool.mtx, NULL);
+    pthread_cond_init(&g_mxfp4_pool.cv_work, NULL);
+    pthread_cond_init(&g_mxfp4_pool.cv_done, NULL);
+    for (int t = 0; t < n_threads; t++) {
+        if (pthread_create(&g_mxfp4_pool.threads[t], NULL, mxfp4_worker_main, (void *)(intptr_t)t) != 0) {
+            g_mxfp4_pool.n_workers = t;
+            break;
+        }
+    }
+    g_mxfp4_pool.initialized = 1;
+    return 0;
+}
+
+void dsv41_cpu_mxfp4_pool_destroy(void) {
+    if (!g_mxfp4_pool.initialized) return;
+    pthread_mutex_lock(&g_mxfp4_pool.mtx);
+    g_mxfp4_pool.shutdown = 1;
+    pthread_cond_broadcast(&g_mxfp4_pool.cv_work);
+    pthread_mutex_unlock(&g_mxfp4_pool.mtx);
+    for (int t = 0; t < g_mxfp4_pool.n_workers; t++) pthread_join(g_mxfp4_pool.threads[t], NULL);
+    pthread_mutex_destroy(&g_mxfp4_pool.mtx);
+    pthread_cond_destroy(&g_mxfp4_pool.cv_work);
+    pthread_cond_destroy(&g_mxfp4_pool.cv_done);
+    free(g_mxfp4_pool.x_q8);
+    free(g_mxfp4_pool.x_sc);
+    free(g_mxfp4_pool.mid_f32);
+    free(g_mxfp4_pool.mid_q8);
+    free(g_mxfp4_pool.mid_sc);
+    free(g_mxfp4_pool.thr_mid_f32);
+    free(g_mxfp4_pool.thr_mid_q8);
+    free(g_mxfp4_pool.thr_mid_sc);
+    free(g_mxfp4_pool.thr_out);
+    g_mxfp4_pool.initialized = 0;
+}
+
+static void mxfp4_pool_dispatch(int stage) {
+    pthread_mutex_lock(&g_mxfp4_pool.mtx);
+    g_mxfp4_pool.stage = stage;
+    g_mxfp4_pool.active_rem = g_mxfp4_pool.n_workers;
+    g_mxfp4_pool.gen++;
+    pthread_cond_broadcast(&g_mxfp4_pool.cv_work);
+    while (g_mxfp4_pool.active_rem > 0) {
+        pthread_cond_wait(&g_mxfp4_pool.cv_done, &g_mxfp4_pool.mtx);
+    }
+    pthread_mutex_unlock(&g_mxfp4_pool.mtx);
+}
+
+void dsv41_cpu_mxfp4_eval_layer_experts(const uint8_t * const *exp_ptrs,
+                                        const float *route_weights,
+                                        int n_experts,
+                                        const float *x_f32,
+                                        int hidden_dim,
+                                        int inter_dim,
+                                        float *out_ffn_accum) {
+    if (n_experts <= 0 || hidden_dim > DSV41_MXFP4_MAX_H || inter_dim > DSV41_MXFP4_MAX_I) return;
+    if (!g_mxfp4_pool.initialized) dsv41_cpu_mxfp4_pool_init(5);
+    if (n_experts > DSV41_MXFP4_MAX_EXP) n_experts = DSV41_MXFP4_MAX_EXP;
+    for (int k = 0; k < n_experts; k++) {
+        g_mxfp4_pool.exp_ptrs[k] = exp_ptrs[k];
+        g_mxfp4_pool.route_w[k]  = route_weights[k];
+    }
+    g_mxfp4_pool.n_experts = n_experts;
+    g_mxfp4_pool.H = hidden_dim;
+    g_mxfp4_pool.I = inter_dim;
+    g_mxfp4_pool.out_ffn = out_ffn_accum;
+    quantize_x_b32_q8(x_f32, hidden_dim, g_mxfp4_pool.x_q8, g_mxfp4_pool.x_sc);
+    mxfp4_pool_dispatch(1);
+    for (int k = 0; k < n_experts; k++) {
+        quantize_x_b32_q8(g_mxfp4_pool.mid_f32 + k * DSV41_MXFP4_MAX_I, inter_dim,
+                          g_mxfp4_pool.mid_q8 + k * DSV41_MXFP4_MAX_I,
+                          g_mxfp4_pool.mid_sc + k * (DSV41_MXFP4_MAX_I / 32));
+    }
+    mxfp4_pool_dispatch(2);
+}
+
+void dsv41_cpu_mxfp4_eval_batch_one_expert(const uint8_t *exp_ptr,
+                                           const float *x_batch_f32,
+                                           const float *route_w_batch,
+                                           int batch_n,
+                                           int hidden_dim,
+                                           int inter_dim,
+                                           float *out_batch_accum) {
+    if (!exp_ptr || batch_n <= 0 || hidden_dim > DSV41_MXFP4_MAX_H || inter_dim > DSV41_MXFP4_MAX_I) return;
+    if (!g_mxfp4_pool.initialized) dsv41_cpu_mxfp4_pool_init(5);
+    int off = 0;
+    while (off < batch_n) {
+        int B = batch_n - off;
+        if (B > DSV41_MXFP4_MAX_BATCH) B = DSV41_MXFP4_MAX_BATCH;
+        g_mxfp4_pool.batch_exp = exp_ptr;
+        g_mxfp4_pool.batch_n   = B;
+        g_mxfp4_pool.H         = hidden_dim;
+        g_mxfp4_pool.I         = inter_dim;
+        g_mxfp4_pool.out_ffn   = out_batch_accum + (size_t)off * (size_t)hidden_dim;
+        for (int t = 0; t < B; t++) {
+            g_mxfp4_pool.batch_rw[t] = route_w_batch[off + t];
+            quantize_x_b32_q8(x_batch_f32 + (size_t)(off + t) * (size_t)hidden_dim, hidden_dim,
+                              g_mxfp4_pool.x_q8 + (size_t)t * DSV41_MXFP4_MAX_H,
+                              g_mxfp4_pool.x_sc + (size_t)t * (DSV41_MXFP4_MAX_H / 32));
+        }
+        mxfp4_pool_dispatch(3);
+        for (int t = 0; t < B; t++) {
+            quantize_x_b32_q8(g_mxfp4_pool.mid_f32 + (size_t)t * DSV41_MXFP4_MAX_I, inter_dim,
+                              g_mxfp4_pool.mid_q8 + (size_t)t * DSV41_MXFP4_MAX_I,
+                              g_mxfp4_pool.mid_sc + (size_t)t * (DSV41_MXFP4_MAX_I / 32));
+        }
+        mxfp4_pool_dispatch(4);
+        off += B;
+    }
+}
+
+void dsv41_cpu_mxfp4_eval_dedup_layer(const Dsv41DedupExpTask *tasks,
+                                      int n_tasks,
+                                      const float *x_batch_f32,
+                                      int n_tokens,
+                                      int hidden_dim,
+                                      int inter_dim,
+                                      float *out_batch_accum) {
+    if (!tasks || n_tasks <= 0 || n_tokens <= 0 || n_tokens > DSV41_MXFP4_MAX_BATCH ||
+        hidden_dim > DSV41_MXFP4_MAX_H || inter_dim > DSV41_MXFP4_MAX_I) return;
+    if (!g_mxfp4_pool.initialized) dsv41_cpu_mxfp4_pool_init(5);
+
+    for (int t = 0; t < n_tokens; t++) {
+        quantize_x_b32_q8(x_batch_f32 + (size_t)t * (size_t)hidden_dim, hidden_dim,
+                          g_mxfp4_pool.x_q8 + (size_t)t * (size_t)DSV41_MXFP4_MAX_H,
+                          g_mxfp4_pool.x_sc + (size_t)t * (size_t)(DSV41_MXFP4_MAX_H / 32));
+    }
+    g_mxfp4_pool.dedup_tasks = tasks;
+    g_mxfp4_pool.dedup_n     = n_tasks;
+    g_mxfp4_pool.dedup_ntoks = n_tokens;
+    g_mxfp4_pool.dedup_next  = 0;
+    g_mxfp4_pool.H           = hidden_dim;
+    g_mxfp4_pool.I           = inter_dim;
+    mxfp4_pool_dispatch(5);
+
+    const int nw = g_mxfp4_pool.n_workers;
+    const size_t n_floats = (size_t)n_tokens * (size_t)hidden_dim;
+    for (int w = 0; w < nw; w++) {
+        const float *src = g_mxfp4_pool.thr_out + (size_t)w * (size_t)DSV41_MXFP4_MAX_BATCH * (size_t)DSV41_MXFP4_MAX_H;
+        for (size_t i = 0; i < n_floats; i++) out_batch_accum[i] += src[i];
+    }
+}
+
+static inline double cpu_e2m1_algebraic(uint32_t nib) {
+    uint32_t s = (nib >> 3) & 1U;
+    uint32_t m = nib & 7U;
+    double v = (m <= 4U) ? (0.5 * (double)m) : ((m == 5U) ? 3.0 : ((m == 6U) ? 4.0 : 6.0));
+    return s ? -v : v;
+}
+
+static int mxfp4_verify_alloc_cold(int hidden_dim, int inter_dim, float **oa, float **or_, float **om) {
+    *oa  = (float *)calloc((size_t)hidden_dim, sizeof(float));
+    *or_ = (float *)calloc((size_t)hidden_dim, sizeof(float));
+    *om  = (float *)calloc((size_t)inter_dim,  sizeof(float));
+    if (!*oa || !*or_ || !*om) { free(*oa); free(*or_); free(*om); return -1; }
+    return 0;
+}
+
+double dsv41_cpu_mxfp4_verify_parity(const uint8_t *exp_slab, const float *x_f32, int hidden_dim, int inter_dim) {
+    float *out_avx = NULL, *out_ref = NULL, *mid = NULL;
+    if (mxfp4_verify_alloc_cold(hidden_dim, inter_dim, &out_avx, &out_ref, &mid) != 0) return 0.0;
+    const uint8_t *ptrs[1] = { exp_slab };
+    float w1_r[1] = { 1.0f };
+    dsv41_cpu_mxfp4_eval_layer_experts(ptrs, w1_r, 1, x_f32, hidden_dim, inter_dim, out_avx);
+
+    const size_t W_B = (size_t)inter_dim * (size_t)(hidden_dim >> 1);
+    const size_t S_B = (size_t)inter_dim * (size_t)(hidden_dim >> 5);
+    const uint8_t *w1 = exp_slab, *s1 = w1 + W_B, *w3 = s1 + S_B, *s3 = w3 + W_B, *w2 = s3 + S_B, *s2 = w2 + W_B;
+    for (int r = 0; r < inter_dim; r++) {
+        double a1 = 0.0, a3 = 0.0;
+        for (int b = 0; b < (hidden_dim >> 5); b++) {
+            double sc1 = (double)cpu_ue8m0_sc(s1[(size_t)r * (size_t)(hidden_dim >> 5) + b]);
+            double sc3 = (double)cpu_ue8m0_sc(s3[(size_t)r * (size_t)(hidden_dim >> 5) + b]);
+            const uint8_t *p1 = w1 + (size_t)r * (size_t)(hidden_dim >> 1) + b * 16;
+            const uint8_t *p3 = w3 + (size_t)r * (size_t)(hidden_dim >> 1) + b * 16;
+            for (int j = 0; j < 16; j++) {
+                double x0 = (double)x_f32[b * 32 + j * 2], x1 = (double)x_f32[b * 32 + j * 2 + 1];
+                a1 += (cpu_e2m1_algebraic(p1[j] & 15U) * x0 + cpu_e2m1_algebraic(p1[j] >> 4) * x1) * sc1;
+                a3 += (cpu_e2m1_algebraic(p3[j] & 15U) * x0 + cpu_e2m1_algebraic(p3[j] >> 4) * x1) * sc3;
+            }
+        }
+        float g1 = (float)a1, g3 = (float)a3;
+        if (g1 > 10.0f) g1 = 10.0f;
+        if (g3 > 10.0f) g3 = 10.0f; else if (g3 < -10.0f) g3 = -10.0f;
+        mid[r] = (g1 / (1.0f + expf(-g1))) * g3;
+    }
+    for (int r = 0; r < hidden_dim; r++) {
+        double a2 = 0.0;
+        for (int b = 0; b < (inter_dim >> 5); b++) {
+            double sc2 = (double)cpu_ue8m0_sc(s2[(size_t)r * (size_t)(inter_dim >> 5) + b]);
+            const uint8_t *p2 = w2 + (size_t)r * (size_t)(inter_dim >> 1) + b * 16;
+            for (int j = 0; j < 16; j++) {
+                a2 += (cpu_e2m1_algebraic(p2[j] & 15U) * (double)mid[b * 32 + j * 2]
+                     + cpu_e2m1_algebraic(p2[j] >> 4) * (double)mid[b * 32 + j * 2 + 1]) * sc2;
+            }
+        }
+        out_ref[r] = (float)a2;
+    }
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int r = 0; r < hidden_dim; r++) {
+        dot += (double)out_avx[r] * (double)out_ref[r];
+        na  += (double)out_avx[r] * (double)out_avx[r];
+        nb  += (double)out_ref[r] * (double)out_ref[r];
+    }
+    free(out_avx); free(out_ref); free(mid);
+    return dot / (sqrt(na * nb) + 1e-18);
 }

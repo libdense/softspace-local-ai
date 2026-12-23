@@ -89,6 +89,39 @@ typedef struct {
 int dsv41_arena_run_240_wave_proof(uint32_t ram_slots, uint32_t vram_slots, uint32_t extent_bytes,
                                    Dsv41Arena240Receipt *out_rcpt);
 
+/* Wave DS-S3: 5-Core Condvar-Sleeping AVX2 Exact MXFP4 Cold-Expert Pool (0 B PCIe expert traffic!) */
+int  dsv41_cpu_mxfp4_pool_init(int n_threads);
+void dsv41_cpu_mxfp4_pool_destroy(void);
+void dsv41_cpu_mxfp4_eval_layer_experts(const uint8_t * const *exp_ptrs,
+                                        const float *route_weights,
+                                        int n_experts,
+                                        const float *x_f32,
+                                        int hidden_dim,
+                                        int inter_dim,
+                                        float *out_ffn_accum);
+void dsv41_cpu_mxfp4_eval_batch_one_expert(const uint8_t *exp_ptr,
+                                           const float *x_batch_f32,
+                                           const float *route_w_batch,
+                                           int batch_n,
+                                           int hidden_dim,
+                                           int inter_dim,
+                                           float *out_batch_accum);
+typedef struct {
+    const uint8_t *exp_ptr;
+    uint8_t        cnt;
+    uint8_t        tok_idx[8];
+    float          route_w[8];
+} Dsv41DedupExpTask;
+
+void dsv41_cpu_mxfp4_eval_dedup_layer(const Dsv41DedupExpTask *tasks,
+                                      int n_tasks,
+                                      const float *x_batch_f32,
+                                      int n_tokens,
+                                      int hidden_dim,
+                                      int inter_dim,
+                                      float *out_batch_accum);
+double dsv41_cpu_mxfp4_verify_parity(const uint8_t *exp_slab, const float *x_f32, int hidden_dim, int inter_dim);
+
 #ifdef __cplusplus
 }
 #endif

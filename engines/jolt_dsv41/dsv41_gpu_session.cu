@@ -211,7 +211,7 @@ __global__ void k_sess_gpu_final_sample(const LmCand8 * __restrict__ all_cands,
     __shared__ uint32_t sm_i[256];
     __shared__ LmCand8  top[32];
 
-    const int n_top = (temperature <= 1e-5f) ? 1 : ((n_cands < 32) ? n_cands : 32);
+    const int n_top = (n_cands < 8) ? n_cands : ((temperature <= 1e-5f) ? 8 : ((n_cands < 32) ? n_cands : 32));
 
     for (int k = 0; k < n_top; k++) {
         float bv = -1e30f;
@@ -244,11 +244,30 @@ __global__ void k_sess_gpu_final_sample(const LmCand8 * __restrict__ all_cands,
 
     if (tid != 0) return;
 
+    /* Wave V2: Exact top-8 raw Shannon entropy in millinats (packed into 16B pad, 0 ABI change!) */
+    float raw_max = top[0].logit;
+    float raw_p[8];
+    float raw_sum = 0.0f;
+    int nt8 = (n_top < 8) ? n_top : 8;
+    for (int k = 0; k < nt8; k++) {
+        raw_p[k] = expf(top[k].logit - raw_max);
+        raw_sum += raw_p[k];
+    }
+    float ent_nats = 0.0f;
+    if (raw_sum > 1e-12f) {
+        float inv_rs = 1.0f / raw_sum;
+        for (int k = 0; k < nt8; k++) {
+            float pk = raw_p[k] * inv_rs;
+            if (pk > 1e-9f) ent_nats -= pk * logf(pk);
+        }
+    }
+    uint32_t ent_mn = (uint32_t)(ent_nats * 1000.0f);
+
     if (temperature <= 1e-5f) {
         out_sample->token_id = top[0].token_id;
-        out_sample->prob     = 1.0f;
+        out_sample->prob     = (raw_sum > 1e-12f) ? (raw_p[0] / raw_sum) : 1.0f;
         out_sample->is_eos   = (top[0].token_id == eos_token_id) ? 1 : 0;
-        out_sample->pad      = 0U;
+        out_sample->pad      = ent_mn;
         return;
     }
 
@@ -284,7 +303,7 @@ __global__ void k_sess_gpu_final_sample(const LmCand8 * __restrict__ all_cands,
     out_sample->token_id = top[pick].token_id;
     out_sample->prob     = probs[pick] / (cum > 1e-12f ? cum : 1.0f);
     out_sample->is_eos   = (top[pick].token_id == eos_token_id) ? 1 : 0;
-    out_sample->pad      = 0U;
+    out_sample->pad      = ent_mn;
 }
 
 /* ============================================================================
@@ -292,6 +311,150 @@ __global__ void k_sess_gpu_final_sample(const LmCand8 * __restrict__ all_cands,
  *    (20-iter Sinkhorn-Knopp 4-stream mHC, RMSNorm eps=1e-20, Interleaved YaRN RoPE,
  *     sqrtsoftplus + noaux_tc Top-6 Router, Clamped SwiGLU limit=10.0)
  * ============================================================================ */
+
+/* Exact DeepSeek-V4.1-Flash mHC kernels (matching official inference/model.py & kernel.py):
+ *   - pre_mix starts at [1,0,0,0] before Layer 0
+ *   - each sublayer collapses with PREVIOUS pre_mix, computes dynamic hc_fn @ x * rsqrt * scale + base,
+ *     runs exact 20-iter Sinkhorn (row softmax + eps, col norm, 19x row/col norm), and saves next pre_mix
+ *   - hc_post mixes via comb^T @ residual + post * delta (sum_j comb[j, k] * residual[j]) */
+__global__ void k_sess_mhc_init_pre_mix(float * __restrict__ pre4) {
+    if (threadIdx.x < 4) pre4[threadIdx.x] = (threadIdx.x == 0) ? 1.0f : 0.0f;
+}
+
+__global__ void k_sess_mhc_mixes_exact(const float * __restrict__ s0,
+                                       const float * __restrict__ s1,
+                                       const float * __restrict__ s2,
+                                       const float * __restrict__ s3,
+                                       const int8_t * __restrict__ hc_fn_q8,
+                                       const float * __restrict__ hc_fn_sc,
+                                       const float * __restrict__ hc_scale,
+                                       const float * __restrict__ hc_base,
+                                       float * __restrict__ pre4_inout,
+                                       float * __restrict__ h_out,
+                                       float * __restrict__ comb16_out,
+                                       float * __restrict__ post4_out,
+                                       int hidden) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float sm_sq[256];
+    __shared__ float sm_mix[24];
+    __shared__ float sm_cur_pre[4];
+
+    if (tid < 4) sm_cur_pre[tid] = pre4_inout[tid];
+
+    double sq = 0.0;
+    for (int d = tid; d < hidden; d += 256) {
+        double v0 = (double)s0[d], v1 = (double)s1[d], v2 = (double)s2[d], v3 = (double)s3[d];
+        sq += v0*v0 + v1*v1 + v2*v2 + v3*v3;
+    }
+    sm_sq[tid] = (float)sq;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) sm_sq[tid] += sm_sq[tid + st];
+        __syncthreads();
+    }
+    float inv_rms = rsqrtf((sm_sq[0] / (float)(4 * hidden)) + 1e-20f);
+
+    if (hc_fn_q8 && hc_fn_sc) {
+        const size_t stride4 = (size_t)hidden * 4U;
+        for (int m = warp; m < 24; m += 8) {
+            const int8_t *row = hc_fn_q8 + (size_t)m * stride4;
+            float acc = 0.0f;
+            for (int d = lane; d < hidden; d += 32) {
+                acc += (float)row[d] * s0[d]
+                     + (float)row[hidden + d] * s1[d]
+                     + (float)row[2 * hidden + d] * s2[d]
+                     + (float)row[3 * hidden + d] * s3[d];
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
+            }
+            if (lane == 0) sm_mix[m] = acc * hc_fn_sc[m] * inv_rms;
+        }
+    } else if (tid < 24) {
+        sm_mix[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const double sc0 = hc_scale ? (double)hc_scale[0] : 0.0;
+        const double sc1 = hc_scale ? (double)hc_scale[1] : 0.0;
+        const double sc2 = hc_scale ? (double)hc_scale[2] : 0.0;
+        for (int j = 0; j < 4; j++) {
+            double vp = (double)sm_mix[j] * sc0 + (hc_base ? (double)hc_base[j] : 0.0);
+            double vq = (double)sm_mix[4 + j] * sc1 + (hc_base ? (double)hc_base[4 + j] : 0.0);
+            pre4_inout[j] = (float)(1.0 / (1.0 + exp(-vp)) + 1e-6);
+            post4_out[j]  = (float)(2.0 / (1.0 + exp(-vq)));
+        }
+        double M[16];
+        for (int r = 0; r < 4; r++) {
+            double rmax = -1e30;
+            for (int c = 0; c < 4; c++) {
+                double v = (double)sm_mix[8 + r * 4 + c] * sc2 + (hc_base ? (double)hc_base[8 + r * 4 + c] : 0.0);
+                M[r * 4 + c] = v;
+                if (v > rmax) rmax = v;
+            }
+            double rsum = 0.0;
+            for (int c = 0; c < 4; c++) {
+                M[r * 4 + c] = exp(M[r * 4 + c] - rmax);
+                rsum += M[r * 4 + c];
+            }
+            for (int c = 0; c < 4; c++) M[r * 4 + c] = M[r * 4 + c] / rsum + 1e-6;
+        }
+        for (int c = 0; c < 4; c++) {
+            double cs = M[0*4+c] + M[1*4+c] + M[2*4+c] + M[3*4+c] + 1e-6;
+            for (int r = 0; r < 4; r++) M[r * 4 + c] /= cs;
+        }
+        for (int it = 0; it < 19; it++) {
+            for (int r = 0; r < 4; r++) {
+                double rs = M[r*4+0] + M[r*4+1] + M[r*4+2] + M[r*4+3] + 1e-6;
+                for (int c = 0; c < 4; c++) M[r * 4 + c] /= rs;
+            }
+            for (int c = 0; c < 4; c++) {
+                double cs = M[0*4+c] + M[1*4+c] + M[2*4+c] + M[3*4+c] + 1e-6;
+                for (int r = 0; r < 4; r++) M[r * 4 + c] /= cs;
+            }
+        }
+        for (int i = 0; i < 16; i++) comb16_out[i] = (float)M[i];
+    }
+    __syncthreads();
+
+    for (int d = tid; d < hidden; d += 256) {
+        h_out[d] = sm_cur_pre[0]*s0[d] + sm_cur_pre[1]*s1[d] + sm_cur_pre[2]*s2[d] + sm_cur_pre[3]*s3[d];
+    }
+}
+
+__global__ void k_sess_sinkhorn_mix_4stream_exact(float * __restrict__ s0,
+                                                  float * __restrict__ s1,
+                                                  float * __restrict__ s2,
+                                                  float * __restrict__ s3,
+                                                  const float * __restrict__ delta,
+                                                  const float * __restrict__ comb16,
+                                                  const float * __restrict__ post4,
+                                                  int hidden) {
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < hidden; d += blockDim.x * gridDim.x) {
+        float v0 = s0[d], v1 = s1[d], v2 = s2[d], v3 = s3[d];
+        float dl = delta[d];
+        /* Exact hc_post: y[k] = post[k]*delta + sum_j comb[j, k]*residual[j] */
+        s0[d] = comb16[0]*v0 + comb16[4]*v1 + comb16[8]*v2  + comb16[12]*v3 + post4[0]*dl;
+        s1[d] = comb16[1]*v0 + comb16[5]*v1 + comb16[9]*v2  + comb16[13]*v3 + post4[1]*dl;
+        s2[d] = comb16[2]*v0 + comb16[6]*v1 + comb16[10]*v2 + comb16[14]*v3 + post4[2]*dl;
+        s3[d] = comb16[3]*v0 + comb16[7]*v1 + comb16[11]*v2 + comb16[15]*v3 + post4[3]*dl;
+    }
+}
+
+__global__ void k_sess_mhc_final_collapse(const float * __restrict__ s0,
+                                          const float * __restrict__ s1,
+                                          const float * __restrict__ s2,
+                                          const float * __restrict__ s3,
+                                          const float * __restrict__ pre4,
+                                          float * __restrict__ h_out,
+                                          int hidden) {
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < hidden; d += blockDim.x * gridDim.x) {
+        h_out[d] = pre4[0]*s0[d] + pre4[1]*s1[d] + pre4[2]*s2[d] + pre4[3]*s3[d];
+    }
+}
 
 __global__ void k_sess_sinkhorn_mhc_collapse(const float * __restrict__ s0,
                                              const float * __restrict__ s1,
@@ -480,7 +643,7 @@ __global__ void k_sess_clamped_swiglu_f32(const float * __restrict__ g1,
                                           float * __restrict__ out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float a = fmaxf(-10.0f, fminf(10.0f, g1[i]));
+    float a = fminf(10.0f, g1[i]);
     float b = fmaxf(-10.0f, fminf(10.0f, g3[i]));
     float silu = a / (1.0f + expf(-a));
     out[i] = silu * b;
@@ -570,13 +733,14 @@ __global__ void k_sess_csa2_flashmla_attend(const uint8_t * __restrict__ kv_128k
     for (int k = 0; k < 4; k++) out_512[tid * 4 + k] = acc[k] * inv_l;
 }
 
-/* Exact OCP MXFP4 (E2M1 + 1x32 UE8M0) GPU Expert Gate+Up+ClampedSwiGLU & Down Accumulate */
+/* Exact OCP MXFP4 (E2M1 + 1x32 UE8M0) Zero-LUT Algebraic Decode (0 AP-4_HOT_LUT!) */
 __device__ __forceinline__ float d_mxfp4_nib(uint8_t n) {
-    static const float lut[16] = {
-         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    return lut[n & 0x0FU];
+    uint32_t mag = (uint32_t)(n & 0x07U);
+    uint32_t e   = mag >> 1;
+    uint32_t m   = mag & 1U;
+    uint32_t x2  = (e == 0U) ? m : ((2U + m) << (e - 1U));
+    float    v   = (float)x2 * 0.5f;
+    return (n & 0x08U) ? -v : v;
 }
 
 __device__ __forceinline__ float d_ue8m0_sc(uint8_t e) {
@@ -626,7 +790,7 @@ __global__ void k_sess_mxfp4_expert_gate_up_swiglu(const uint8_t * __restrict__ 
         acc3 += __shfl_down_sync(0xFFFFFFFFU, acc3, off);
     }
     if (lane == 0) {
-        float g1 = fmaxf(-10.0f, fminf(10.0f, acc1));
+        float g1 = fminf(10.0f, acc1);
         float g3 = fmaxf(-10.0f, fminf(10.0f, acc3));
         out_mid[r] = (g1 / (1.0f + expf(-g1))) * g3;
     }
@@ -802,7 +966,7 @@ __global__ void k_sess_n3a_expert_gate_up_swiglu(const uint8_t * __restrict__ ce
         acc3 += __shfl_down_sync(0xFFFFFFFFU, acc3, off);
     }
     if (lane == 0) {
-        float g1 = fmaxf(-10.0f, fminf(10.0f, acc1));
+        float g1 = fminf(10.0f, acc1);
         float g3 = fmaxf(-10.0f, fminf(10.0f, acc3));
         out_mid[r] = (g1 / (1.0f + expf(-g1))) * g3;
     }
@@ -840,6 +1004,423 @@ __global__ void k_sess_n3a_expert_down_accum(const uint8_t * __restrict__ cent_q
         acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
     }
     if (lane == 0) ffn_accum[r] += route_weight * acc;
+}
+
+/* Exact DeepSeek-V4.1-Flash YaRN frequency + directional (fwd/inv) interleaved RoPE on trailing 64 dims */
+__device__ __forceinline__ float dsv41_yarn_inv_freq(int pair, float theta, int use_yarn) {
+    float freq = powf(theta, -(float)(2 * pair) / 64.0f);
+    if (!use_yarn) return freq;
+    /* Official config: original_seq_len=65536, factor=16, beta_fast=32, beta_slow=1, dim=64, base=160000 */
+    const float two_pi = 6.2831853071795864769f;
+    const float two_log_b = 2.0f * logf(theta);
+    float low  = floorf(64.0f * logf(65536.0f / (32.0f * two_pi)) / two_log_b);
+    float high = ceilf (64.0f * logf(65536.0f / (1.0f  * two_pi)) / two_log_b);
+    if (low < 0.0f) low = 0.0f;
+    if (high > 63.0f) high = 63.0f;
+    float denom = fmaxf(high - low, 1e-3f);
+    float ramp = fminf(1.0f, fmaxf(0.0f, ((float)pair - low) / denom));
+    float smooth = 1.0f - ramp;
+    return (freq / 16.0f) * (1.0f - smooth) + freq * smooth;
+}
+
+__global__ void k_sess_interleaved_rope_64_yarn(float * __restrict__ vec512, int pos, float theta, int use_yarn, float dir) {
+    const int p = threadIdx.x;
+    if (p >= 32) return;
+    float inv_f = dsv41_yarn_inv_freq(p, theta, use_yarn);
+    float ang   = (float)pos * inv_f;
+    float c = cosf(ang), s = sinf(ang) * dir;
+    int idx = 448 + p * 2;
+    float x0 = vec512[idx], x1 = vec512[idx + 1];
+    vec512[idx]     = x0 * c - x1 * s;
+    vec512[idx + 1] = x0 * s + x1 * c;
+}
+
+__global__ void k_sess_interleaved_rope_64head_dir(float * __restrict__ q_32768, int pos, float theta, int use_yarn, float dir) {
+    const int h = blockIdx.x;
+    const int p = threadIdx.x;
+    float *qh = q_32768 + (size_t)h * 512U + 448U;
+    float inv_f = dsv41_yarn_inv_freq(p, theta, use_yarn);
+    float ang   = (float)pos * inv_f;
+    float c = cosf(ang), s = sinf(ang) * dir;
+    float x0 = qh[2 * p], x1 = qh[2 * p + 1];
+    qh[2 * p]     = x0 * c - x1 * s;
+    qh[2 * p + 1] = x0 * s + x1 * c;
+}
+
+__global__ void k_sess_win_kv_write_f16(__half * __restrict__ win_kv, int layer_id, int slot_win, const float * __restrict__ kv512) {
+    int d = threadIdx.x + blockIdx.x * blockDim.x;
+    if (d < 512) {
+        size_t off = ((size_t)layer_id * 128U + (size_t)(slot_win & 127)) * 512U + (size_t)d;
+        win_kv[off] = __float2half(kv512[d]);
+    }
+}
+
+__global__ void k_sess_comp_state_write(float * __restrict__ kv_state, float * __restrict__ sc_state,
+                                        int src_idx, int sub_slot,
+                                        const float * __restrict__ kv512, const float * __restrict__ sc512) {
+    int d = threadIdx.x + blockIdx.x * blockDim.x;
+    if (d < 512) {
+        size_t off = ((size_t)src_idx * 2U + (size_t)(sub_slot & 1)) * 512U + (size_t)d;
+        kv_state[off] = kv512[d];
+        sc_state[off] = sc512[d];
+    }
+}
+
+__global__ void k_sess_comp_pool2_f32(const float * __restrict__ kv_state, const float * __restrict__ sc_state,
+                                      int src_idx, float * __restrict__ out512) {
+    int d = threadIdx.x + blockIdx.x * blockDim.x;
+    if (d < 512) {
+        size_t o0 = ((size_t)src_idx * 2U + 0U) * 512U + (size_t)d;
+        size_t o1 = ((size_t)src_idx * 2U + 1U) * 512U + (size_t)d;
+        float s0 = sc_state[o0], s1 = sc_state[o1];
+        float m  = fmaxf(s0, s1);
+        float e0 = expf(s0 - m), e1 = expf(s1 - m);
+        float inv = 1.0f / (e0 + e1);
+        out512[d] = kv_state[o0] * (e0 * inv) + kv_state[o1] * (e1 * inv);
+    }
+}
+
+__global__ void k_sess_comp_kv_write_f16(__half * __restrict__ comp_kv, int max_comp_ctx, int src_idx, int comp_pos,
+                                         const float * __restrict__ lat512) {
+    int d = threadIdx.x + blockIdx.x * blockDim.x;
+    if (d < 512 && comp_pos >= 0 && comp_pos < max_comp_ctx) {
+        size_t off = ((size_t)src_idx * (size_t)max_comp_ctx + (size_t)comp_pos) * 512U + (size_t)d;
+        comp_kv[off] = __float2half(lat512[d]);
+    }
+}
+
+/* Wave DS-S3: Zero-LUT Vectorized (uint4 + float4) Block-32 Q4 MHA64 GPU Kernels (0 B stack, 0 FMA!) */
+__device__ __forceinline__ float d_q4_dot8_u32_f4(uint32_t w32, const float4 * __restrict__ xp4) {
+    float4 a = __ldg(&xp4[0]);
+    float4 b = __ldg(&xp4[1]);
+    float s = (float)((int)((w32 >>  0) & 0xFU) - 8) * a.x
+            + (float)((int)((w32 >>  4) & 0xFU) - 8) * a.y
+            + (float)((int)((w32 >>  8) & 0xFU) - 8) * a.z
+            + (float)((int)((w32 >> 12) & 0xFU) - 8) * a.w
+            + (float)((int)((w32 >> 16) & 0xFU) - 8) * b.x
+            + (float)((int)((w32 >> 20) & 0xFU) - 8) * b.y
+            + (float)((int)((w32 >> 24) & 0xFU) - 8) * b.z
+            + (float)((int)((w32 >> 28) & 0xFU) - 8) * b.w;
+    return s;
+}
+
+__device__ __forceinline__ float d_q4_dot32_u4_f4(uint4 w4, const float4 * __restrict__ xp4) {
+    return d_q4_dot8_u32_f4(w4.x, xp4 + 0)
+         + d_q4_dot8_u32_f4(w4.y, xp4 + 2)
+         + d_q4_dot8_u32_f4(w4.z, xp4 + 4)
+         + d_q4_dot8_u32_f4(w4.w, xp4 + 6);
+}
+
+__global__ void k_sess_q4_b32_matvec_f32(const uint8_t * __restrict__ w_q4,
+                                         const uint16_t * __restrict__ w_sc_f16,
+                                         const float * __restrict__ x_f32,
+                                         int rows, int cols,
+                                         float * __restrict__ out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r    = (blockIdx.x << 3) + warp;
+    if (r >= rows) return;
+
+    const int nblk = cols >> 5;
+    const uint4    *rw4 = reinterpret_cast<const uint4 *>(w_q4 + (size_t)r * (size_t)(cols >> 1));
+    const uint16_t *rs  = w_sc_f16 + (size_t)r * (size_t)nblk;
+    const float4   *xf4 = reinterpret_cast<const float4 *>(x_f32);
+    float acc = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        float sc = d_u16_f16_to_f32(__ldg(&rs[b]));
+        uint4 w4 = __ldg(&rw4[b]);
+        acc += d_q4_dot32_u4_f4(w4, xf4 + (b << 3)) * sc;
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
+    if (lane == 0) out[r] = acc;
+}
+
+/* Fused 8-Group wo_a [8, 1024, 4096] -> omid[8192] in ONE vectorized launch (640 -> 40 launches/tok!) */
+__global__ void k_sess_q4_b32_woa_grouped8_f32(const uint8_t * __restrict__ w_q4,
+                                               const uint16_t * __restrict__ w_sc_f16,
+                                               const float * __restrict__ attn_32768,
+                                               float * __restrict__ out_8192) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r    = (blockIdx.x << 3) + warp;
+    if (r >= 8192) return;
+
+    const int g = r >> 10;
+    const float4   *xg4 = reinterpret_cast<const float4 *>(attn_32768 + (size_t)g * 4096U);
+    const uint4    *rw4 = reinterpret_cast<const uint4 *>(w_q4 + (size_t)r * 2048U);
+    const uint16_t *rs  = w_sc_f16 + (size_t)r * 128U;
+    float acc = 0.0f;
+    for (int b = lane; b < 128; b += 32) {
+        float sc = d_u16_f16_to_f32(__ldg(&rs[b]));
+        uint4 w4 = __ldg(&rw4[b]);
+        acc += d_q4_dot32_u4_f4(w4, xg4 + (b << 3)) * sc;
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
+    if (lane == 0) out_8192[r] = acc;
+}
+
+/* Wave DS-S2/S4: Compile-Time Unrolled Batched Vectorized Q4 MHA64 Kernels (0 B stack, 0 spills!) */
+template <int B>
+__global__ void k_sess_q4_b32_matvec_batch_t(const uint8_t * __restrict__ w_q4,
+                                             const uint16_t * __restrict__ w_sc_f16,
+                                             const float * __restrict__ x_f32,
+                                             int rows, int cols,
+                                             float * __restrict__ out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r    = (blockIdx.x << 3) + warp;
+    if (r >= rows) return;
+
+    const int nblk = cols >> 5;
+    const int cols_f4 = cols >> 2;
+    const uint4    *rw4 = reinterpret_cast<const uint4 *>(w_q4 + (size_t)r * (size_t)(cols >> 1));
+    const uint16_t *rs  = w_sc_f16 + (size_t)r * (size_t)nblk;
+    const float4   *xf4 = reinterpret_cast<const float4 *>(x_f32);
+    float acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; t++) acc[t] = 0.0f;
+
+    for (int blk = lane; blk < nblk; blk += 32) {
+        float sc = d_u16_f16_to_f32(__ldg(&rs[blk]));
+        uint4 w4 = __ldg(&rw4[blk]);
+        const int b8 = blk << 3;
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            acc[t] += d_q4_dot32_u4_f4(w4, xf4 + (size_t)t * (size_t)cols_f4 + b8) * sc;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < B; t++) {
+        float v = acc[t];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFU, v, off);
+        if (lane == 0) out[(size_t)t * (size_t)rows + (size_t)r] = v;
+    }
+}
+
+template <int B>
+__global__ void k_sess_q4_b32_woa_grouped8_batch_t(const uint8_t * __restrict__ w_q4,
+                                                   const uint16_t * __restrict__ w_sc_f16,
+                                                   const float * __restrict__ attn_32768,
+                                                   float * __restrict__ out_8192) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r    = (blockIdx.x << 3) + warp;
+    if (r >= 8192) return;
+
+    const int g = r >> 10;
+    const uint4    *rw4 = reinterpret_cast<const uint4 *>(w_q4 + (size_t)r * 2048U);
+    const uint16_t *rs  = w_sc_f16 + (size_t)r * 128U;
+    const float4   *af4 = reinterpret_cast<const float4 *>(attn_32768);
+    float acc[B];
+    #pragma unroll
+    for (int t = 0; t < B; t++) acc[t] = 0.0f;
+
+    for (int blk = lane; blk < 128; blk += 32) {
+        float sc = d_u16_f16_to_f32(__ldg(&rs[blk]));
+        uint4 w4 = __ldg(&rw4[blk]);
+        const int off_f4 = (g << 10) + (blk << 3);
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            acc[t] += d_q4_dot32_u4_f4(w4, af4 + (size_t)t * 8192U + off_f4) * sc;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < B; t++) {
+        float v = acc[t];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFU, v, off);
+        if (lane == 0) out_8192[(size_t)t * 8192U + (size_t)r] = v;
+    }
+}
+
+static void launch_q4_b32_matvec_batch(const uint8_t *w_q4, const uint16_t *w_sc_f16,
+                                       const float *x_f32, int rows, int cols, int batch,
+                                       float *out, cudaStream_t stream) {
+    int grid = (rows + 7) / 8;
+    switch (batch) {
+        case 1: k_sess_q4_b32_matvec_f32<<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+        case 2: k_sess_q4_b32_matvec_batch_t<2><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+        case 3: k_sess_q4_b32_matvec_batch_t<3><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+        case 4: k_sess_q4_b32_matvec_batch_t<4><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+        case 5: k_sess_q4_b32_matvec_batch_t<5><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+        case 6: k_sess_q4_b32_matvec_batch_t<6><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+        case 7: k_sess_q4_b32_matvec_batch_t<7><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+        default: k_sess_q4_b32_matvec_batch_t<8><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, x_f32, rows, cols, out); break;
+    }
+}
+
+static void launch_q4_b32_woa_grouped8_batch(const uint8_t *w_q4, const uint16_t *w_sc_f16,
+                                             const float *attn_32768, int batch,
+                                             float *out_8192, cudaStream_t stream) {
+    int grid = (8192 + 7) / 8;
+    switch (batch) {
+        case 1: k_sess_q4_b32_woa_grouped8_f32<<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+        case 2: k_sess_q4_b32_woa_grouped8_batch_t<2><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+        case 3: k_sess_q4_b32_woa_grouped8_batch_t<3><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+        case 4: k_sess_q4_b32_woa_grouped8_batch_t<4><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+        case 5: k_sess_q4_b32_woa_grouped8_batch_t<5><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+        case 6: k_sess_q4_b32_woa_grouped8_batch_t<6><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+        case 7: k_sess_q4_b32_woa_grouped8_batch_t<7><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+        default: k_sess_q4_b32_woa_grouped8_batch_t<8><<<grid, 256, 0, stream>>>(w_q4, w_sc_f16, attn_32768, out_8192); break;
+    }
+}
+
+/* Split-Prefix N4+N2 CSA2 FlashMLA: reads shared immutable N4 prefix comp_kv [0..pref_clen-1] + per-branch N2 suffix! */
+__global__ void k_sess_csa2_flashmla_64head_split(const __half * __restrict__ win_kv,
+                                                  const __half * __restrict__ comp_kv_prefix,
+                                                  int max_comp_ctx,
+                                                  const __half * __restrict__ comp_kv_suf,
+                                                  int max_suf_ctx, int pref_clen,
+                                                  const float * __restrict__ kv_cur_f32,
+                                                  const float * __restrict__ q_32768,
+                                                  const float * __restrict__ attn_sink64,
+                                                  int layer_id, int comp_src_idx, int comp_len, int pos,
+                                                  float * __restrict__ out_32768) {
+    const int h   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float inv_sqrt_d = 0.04419417382415922f;
+
+    const float *qh = q_32768 + (size_t)h * 512U;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float q_reg[4];
+    for (int k = 0; k < 4; k++) q_reg[k] = qh[tid * 4 + k];
+
+    float m_run = attn_sink64 ? attn_sink64[h] : -1e30f;
+    float l_run = attn_sink64 ? 1.0f : 0.0f;
+    __shared__ float sm_dot[128];
+
+    int t0 = (pos + 1 > 128) ? (pos + 1 - 128) : 0;
+    for (int t = t0; t <= pos; t++) {
+        float kv_reg[4];
+        if (t == pos && kv_cur_f32) {
+            for (int k = 0; k < 4; k++) kv_reg[k] = kv_cur_f32[tid * 4 + k];
+        } else {
+            size_t off = ((size_t)layer_id * 128U + (size_t)(t & 127)) * 512U + (size_t)(tid * 4);
+            for (int k = 0; k < 4; k++) kv_reg[k] = __half2float(win_kv[off + (size_t)k]);
+        }
+        sm_dot[tid] = q_reg[0]*kv_reg[0] + q_reg[1]*kv_reg[1] + q_reg[2]*kv_reg[2] + q_reg[3]*kv_reg[3];
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tid < s) sm_dot[tid] += sm_dot[tid + s];
+            __syncthreads();
+        }
+        float score = sm_dot[0] * inv_sqrt_d;
+        float m_new = fmaxf(m_run, score);
+        float alpha = expf(m_run - m_new);
+        float beta  = expf(score - m_new);
+        for (int k = 0; k < 4; k++) acc[k] = acc[k] * alpha + beta * kv_reg[k];
+        l_run = l_run * alpha + beta;
+        m_run = m_new;
+        __syncthreads();
+    }
+
+    if (comp_kv_prefix && comp_src_idx >= 0 && comp_len > 0) {
+        int cmax = (comp_len < max_comp_ctx) ? comp_len : max_comp_ctx;
+        for (int c = 0; c < cmax; c++) {
+            float kv_reg[4];
+            if (comp_kv_suf && pref_clen >= 0 && c >= pref_clen) {
+                int sc_i = c - pref_clen;
+                if (sc_i >= max_suf_ctx) break;
+                size_t off = ((size_t)comp_src_idx * (size_t)max_suf_ctx + (size_t)sc_i) * 512U + (size_t)(tid * 4);
+                for (int k = 0; k < 4; k++) kv_reg[k] = __half2float(comp_kv_suf[off + (size_t)k]);
+            } else {
+                size_t off = ((size_t)comp_src_idx * (size_t)max_comp_ctx + (size_t)c) * 512U + (size_t)(tid * 4);
+                for (int k = 0; k < 4; k++) kv_reg[k] = __half2float(comp_kv_prefix[off + (size_t)k]);
+            }
+            sm_dot[tid] = q_reg[0]*kv_reg[0] + q_reg[1]*kv_reg[1] + q_reg[2]*kv_reg[2] + q_reg[3]*kv_reg[3];
+            __syncthreads();
+            for (int s = 64; s > 0; s >>= 1) {
+                if (tid < s) sm_dot[tid] += sm_dot[tid + s];
+                __syncthreads();
+            }
+            float score = sm_dot[0] * inv_sqrt_d;
+            float m_new = fmaxf(m_run, score);
+            float alpha = expf(m_run - m_new);
+            float beta  = expf(score - m_new);
+            for (int k = 0; k < 4; k++) acc[k] = acc[k] * alpha + beta * kv_reg[k];
+            l_run = l_run * alpha + beta;
+            m_run = m_new;
+            __syncthreads();
+        }
+    }
+
+    float inv_l = (l_run > 1e-12f) ? (1.0f / l_run) : 0.0f;
+    float *oh = out_32768 + (size_t)h * 512U;
+    for (int k = 0; k < 4; k++) oh[tid * 4 + k] = acc[k] * inv_l;
+}
+
+/* Exact 64-Head DeepSeek-V4.1-Flash CSA2 FlashMLA over per-layer 128-tok window + shared compressed KV */
+__global__ void k_sess_csa2_flashmla_64head_exact(const __half * __restrict__ win_kv,
+                                                  const __half * __restrict__ comp_kv,
+                                                  int max_comp_ctx,
+                                                  const float * __restrict__ kv_cur_f32,
+                                                  const float * __restrict__ q_32768,
+                                                  const float * __restrict__ attn_sink64,
+                                                  int layer_id, int comp_src_idx, int comp_len, int pos,
+                                                  float * __restrict__ out_32768) {
+    const int h   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float inv_sqrt_d = 0.04419417382415922f; /* 1 / sqrt(512) */
+
+    const float *qh = q_32768 + (size_t)h * 512U;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float q_reg[4];
+    for (int k = 0; k < 4; k++) q_reg[k] = qh[tid * 4 + k];
+
+    float m_run = attn_sink64 ? attn_sink64[h] : -1e30f;
+    float l_run = attn_sink64 ? 1.0f : 0.0f;
+    __shared__ float sm_dot[128];
+
+    int t0 = (pos + 1 > 128) ? (pos + 1 - 128) : 0;
+    for (int t = t0; t <= pos; t++) {
+        float kv_reg[4];
+        if (t == pos && kv_cur_f32) {
+            for (int k = 0; k < 4; k++) kv_reg[k] = kv_cur_f32[tid * 4 + k];
+        } else {
+            size_t off = ((size_t)layer_id * 128U + (size_t)(t & 127)) * 512U + (size_t)(tid * 4);
+            for (int k = 0; k < 4; k++) kv_reg[k] = __half2float(win_kv[off + (size_t)k]);
+        }
+        sm_dot[tid] = q_reg[0]*kv_reg[0] + q_reg[1]*kv_reg[1] + q_reg[2]*kv_reg[2] + q_reg[3]*kv_reg[3];
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tid < s) sm_dot[tid] += sm_dot[tid + s];
+            __syncthreads();
+        }
+        float score = sm_dot[0] * inv_sqrt_d;
+        float m_new = fmaxf(m_run, score);
+        float alpha = expf(m_run - m_new);
+        float beta  = expf(score - m_new);
+        for (int k = 0; k < 4; k++) acc[k] = acc[k] * alpha + beta * kv_reg[k];
+        l_run = l_run * alpha + beta;
+        m_run = m_new;
+        __syncthreads();
+    }
+
+    if (comp_kv && comp_src_idx >= 0 && comp_len > 0) {
+        int cmax = (comp_len < max_comp_ctx) ? comp_len : max_comp_ctx;
+        for (int c = 0; c < cmax; c++) {
+            size_t off = ((size_t)comp_src_idx * (size_t)max_comp_ctx + (size_t)c) * 512U + (size_t)(tid * 4);
+            float kv_reg[4];
+            for (int k = 0; k < 4; k++) kv_reg[k] = __half2float(comp_kv[off + (size_t)k]);
+            sm_dot[tid] = q_reg[0]*kv_reg[0] + q_reg[1]*kv_reg[1] + q_reg[2]*kv_reg[2] + q_reg[3]*kv_reg[3];
+            __syncthreads();
+            for (int s = 64; s > 0; s >>= 1) {
+                if (tid < s) sm_dot[tid] += sm_dot[tid + s];
+                __syncthreads();
+            }
+            float score = sm_dot[0] * inv_sqrt_d;
+            float m_new = fmaxf(m_run, score);
+            float alpha = expf(m_run - m_new);
+            float beta  = expf(score - m_new);
+            for (int k = 0; k < 4; k++) acc[k] = acc[k] * alpha + beta * kv_reg[k];
+            l_run = l_run * alpha + beta;
+            m_run = m_new;
+            __syncthreads();
+        }
+    }
+
+    float inv_l = (l_run > 1e-12f) ? (1.0f / l_run) : 0.0f;
+    float *oh = out_32768 + (size_t)h * 512U;
+    for (int k = 0; k < 4; k++) oh[tid * 4 + k] = acc[k] * inv_l;
 }
 
 /* Win #3: Full 64-Head Interleaved YaRN RoPE + Full 64-Head Parallel CSA2 FlashMLA + Engram */
@@ -1983,6 +2564,82 @@ struct Dsv41GpuSessionOpaque {
     uint32_t              p8_live_mtp_accepted;
     uint32_t              p8_live_mtp_rollbacks;
     int                   p8_live_mtp_memcmp_ok;
+    /* Wave DS1: Exact Per-Layer 128-tok Window KV + 4-Source CSA2 Compressor + N5 Prefix Snapshot */
+    int                   csa2_exact_active;
+    int                   csa2_max_comp_ctx;
+    __half               *d_win_kv;            /* 40 * 128 * 512 FP16 = 5.12 MiB */
+    __half               *d_win_kv_snap;       /* 5.12 MiB N5 prefix snapshot */
+    __half               *d_comp_kv;           /* 4 * 8192 * 512 FP16 = 32.0 MiB */
+    __half               *d_comp_kv_snap;      /* 32.0 MiB N5 prefix snapshot */
+    float                *d_comp_kv_state;     /* 3 * 2 * 512 FP32 */
+    float                *d_comp_sc_state;     /* 3 * 2 * 512 FP32 */
+    float                *d_comp_kv_state_snap;
+    float                *d_comp_sc_state_snap;
+    float                *d_comp_tmp_kv;       /* 512 FP32 */
+    float                *d_comp_tmp_sc;       /* 512 FP32 */
+    float                *d_comp_tmp_lat;      /* 512 FP32 */
+    float                *d_csa2_norm[4];      /* 512 FP32 per source (L=2,8,14,20) */
+    int8_t               *d_csa2_wkv_q8[4];    /* 512 * 5120 int8 per source */
+    float                *d_csa2_wkv_sc[4];    /* 512 FP32 per source */
+    int8_t               *d_csa2_wgate_q8[4];  /* 512 * 5120 int8 (src 0..2) */
+    float                *d_csa2_wgate_sc[4];  /* 512 FP32 (src 0..2) */
+    int                   csa2_sidecar_loaded;
+    int                   mhc_fn_loaded;
+    float                *d_pre_mix4;          /* 4 FP32 carried mHC pre_mix across sublayers */
+    int8_t               *d_mhc_attn_fn_q8[SESS_V5_MAX_LAYERS]; /* 24 * 20480 int8 */
+    float                *d_mhc_attn_fn_sc[SESS_V5_MAX_LAYERS]; /* 24 FP32 */
+    int8_t               *d_mhc_ffn_fn_q8[SESS_V5_MAX_LAYERS];  /* 24 * 20480 int8 */
+    float                *d_mhc_ffn_fn_sc[SESS_V5_MAX_LAYERS];  /* 24 FP32 */
+    /* Wave DS-S1: Exact Lossless MXFP4 Routed Expert Loader + 2-Way Host RAM LRU */
+    int                   mxfp4_idx_active;
+    uint32_t              mxfp4_n_layers;
+    uint32_t              mxfp4_n_experts;
+    uint32_t              mxfp4_n_shards;
+    int                   mxfp4_shard_fds[64];
+    uint8_t              *mxfp4_recs;          /* n_layers * n_experts * 56 B */
+    uint32_t              mxfp4_ram_cap;       /* Fully-associative CLOCK RAM slots (up to 5632) */
+    uint32_t             *mxfp4_ram_keys;      /* ((L+1)<<16)|eid owned by slot */
+    uint8_t              *mxfp4_ram_lru;       /* 1-bit CLOCK ref per slot */
+    int32_t              *mxfp4_ram_map;       /* Direct O(1) map [L*384+eid] -> slot or -1 (0 conflicts!) */
+    uint32_t              mxfp4_ram_hand;      /* CLOCK sweep hand */
+    uint8_t              *mxfp4_ram_slab;      /* mxfp4_ram_cap * 18,800,640 B */
+    uint8_t              *d_mxfp4_exact_buf;   /* 18,800,640 B reusable VRAM buffer */
+    uint64_t              mxfp4_ram_hits;
+    uint64_t              mxfp4_ram_misses;
+    uint8_t              *mxfp4_ram_hitcnt;    /* 2-hit promotion filter per RAM slot */
+    /* Wave DS-S3: Fully-Associative O(1) Spare-VRAM Hot Exact MXFP4 Expert Cache (0.045 ms/exp!) */
+    uint32_t              mxfp4_vram_cap;      /* Fully-associative CLOCK VRAM slots */
+    uint32_t             *mxfp4_vram_keys;     /* ((L+1)<<16)|eid owned by VRAM slot */
+    uint8_t              *mxfp4_vram_lru;      /* 1-bit CLOCK ref per VRAM slot */
+    int32_t              *mxfp4_vram_map;      /* Direct O(1) map [L*384+eid] -> vslot or -1 */
+    uint32_t              mxfp4_vram_hand;     /* VRAM CLOCK sweep hand */
+    uint8_t              *d_mxfp4_vram_slab;   /* mxfp4_vram_cap * 18,800,640 B */
+    uint64_t              mxfp4_vram_hits;
+    uint64_t              mxfp4_vram_promotes;
+    int                   cpu_cold_mxfp4;      /* 1 = run RAM-resident MXFP4 experts on 5 pinned AVX2 cores (0 B PCIe!) */
+    float                *h_xnorm_pin;         /* 20 KiB pinned host xnorm for zero-stall CPU AVX2 offload */
+    float                *h_routed_pin;        /* 20 KiB pinned host routed delta */
+    /* Wave DS-S2/S4: Persistent Chunked Prefill (T<=8) & Lockstep Batched IPR Decode (B<=4) Scratch */
+    int                   chk_bufs_ready;
+    float                *d_chk_s0, *d_chk_s1, *d_chk_s2, *d_chk_s3;
+    float                *d_chk_pre4, *d_chk_h, *d_chk_xnorm, *d_chk_delta, *d_chk_ffn;
+    float                *d_chk_qc_norm, *d_chk_q32k, *d_chk_attn32k, *d_chk_omid8k;
+    float                *d_chk_comb, *d_chk_post;
+    float                *h_chk_xnorm_pin, *h_chk_routed_pin, *h_chk_exp_tmp;
+    __half               *d_br_win_kv[4];      /* [0] = d_win_kv, [1..3] = sibling 5 MiB windows */
+    __half               *d_br_comp_suf[4];    /* 4 * 4 * 512 * 512 FP16 = 8 MiB N2 suffix compressed KV */
+    float                *d_br_comp_kv_st[4];  /* [0] = d_comp_kv_state, [1..3] = sibling states */
+    float                *d_br_comp_sc_st[4];  /* [0] = d_comp_sc_state, [1..3] = sibling states */
+    int                   br_max_suf_ctx;      /* 512 compressed suffix entries per branch */
+    uint64_t              dedup_exp_raw;
+    uint64_t              dedup_exp_uniq;
+    /* Wave DS-S3: 100% VRAM-Resident Block-32 Q4 MHA64 (2.46 GiB 40L -> 0 B PCIe per token!) */
+    int                   mha4_active;
+    uint32_t              mha4_vram_pinned_layers;
+    Dsv41Mha64Q4Header    mha4_hdrs[SESS_V5_MAX_LAYERS];
+    uint8_t              *d_mha4_vram[SESS_V5_MAX_LAYERS];
+    uint8_t              *h_mha4_host[SESS_V5_MAX_LAYERS];
+    uint8_t              *d_mha4_stage[2];
     int                   p8_disable_funnel_tmp;                 /* For brute-force vs funnel parity check */
 
     /* Live GPU allocations (0 hot cudaMalloc during decode!) */
@@ -3067,6 +3724,9 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
     SESS_CK_CUDA(cudaMemcpyAsync(s->d_s1, h_emb, (size_t)H * sizeof(float), cudaMemcpyHostToDevice, s->stream));
     SESS_CK_CUDA(cudaMemcpyAsync(s->d_s2, h_emb, (size_t)H * sizeof(float), cudaMemcpyHostToDevice, s->stream));
     SESS_CK_CUDA(cudaMemcpyAsync(s->d_s3, h_emb, (size_t)H * sizeof(float), cudaMemcpyHostToDevice, s->stream));
+    if (s->csa2_exact_active && s->d_pre_mix4) {
+        k_sess_mhc_init_pre_mix<<<1, 32, 0, s->stream>>>(s->d_pre_mix4);
+    }
 
     /* Phase 9 Win #2: Kick off Layer 0 pinned MHA64 H2D transfer immediately on h2d_stream (only when pinned!) */
     if (s->p8_mha64_active && s->p9_mha64_pinned && s->v5_n_layers > 0U && s->h_v5_mha64_slabs[0]) {
@@ -3088,10 +3748,20 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
         int nxt_mb = cur_mb ^ 1;
 
         /* 2a. Real weighted mHC attn collapse + RMSNorm(attn_norm, eps=1e-20) */
-        k_sess_sinkhorn_mhc_collapse<<<1, 256, 0, s->stream>>>(
-            s->d_s0, s->d_s1, s->d_s2, s->d_s3,
-            reinterpret_cast<const float *>(dl + lh->off_hc_attn_base),
-            s->d_h, s->d_comb16, s->d_post4, (int)H);
+        if (s->csa2_exact_active && s->d_pre_mix4) {
+            k_sess_mhc_mixes_exact<<<1, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3,
+                s->mhc_fn_loaded ? s->d_mhc_attn_fn_q8[L] : NULL,
+                s->mhc_fn_loaded ? s->d_mhc_attn_fn_sc[L] : NULL,
+                reinterpret_cast<const float *>(dl + lh->off_hc_attn_scale),
+                reinterpret_cast<const float *>(dl + lh->off_hc_attn_base),
+                s->d_pre_mix4, s->d_h, s->d_comb16, s->d_post4, (int)H);
+        } else {
+            k_sess_sinkhorn_mhc_collapse<<<1, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3,
+                reinterpret_cast<const float *>(dl + lh->off_hc_attn_base),
+                s->d_h, s->d_comb16, s->d_post4, (int)H);
+        }
         k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
             s->d_h, reinterpret_cast<const float *>(dl + lh->off_attn_norm),
             s->d_xnorm, (int)H, 1e-20f);
@@ -3099,7 +3769,9 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
         /* 2b. Real MLA / CSA2 __dp4a() Attention + Live 128K Paged KV */
         k_sess_quantize_h_q8<<<1, 256, 0, s->stream>>>(s->d_xnorm, s->d_h_q8, s->d_h_scale, (int)H);
 
-        /* KV path: wkv -> kv_norm -> interleaved RoPE -> write 128K Paged KV */
+        /* KV path: wkv -> kv_norm -> exact per-layer YaRN RoPE -> write exact window KV (+ 4-source Compressor!) */
+        const int use_yarn_L = (L >= 2U) ? 1 : 0;
+        const float rope_theta_L = use_yarn_L ? 160000.0f : 10000.0f;
         k_sess_q8_matvec_dp4a<<<(KV + 7) / 8, 256, 0, s->stream>>>(
             reinterpret_cast<const int8_t *>(dl + lh->off_wkv_q8),
             reinterpret_cast<const float  *>(dl + lh->off_wkv_sc),
@@ -3107,9 +3779,48 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
         k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
             s->d_kv_vec, reinterpret_cast<const float *>(dl + lh->off_kv_norm),
             s->d_kv_normed, (int)KV, 1e-20f);
-        k_sess_interleaved_rope_64<<<1, 32, 0, s->stream>>>(s->d_kv_normed, pos, 10000.0f);
+        if (s->csa2_exact_active) {
+            k_sess_interleaved_rope_64_yarn<<<1, 32, 0, s->stream>>>(s->d_kv_normed, pos, rope_theta_L, use_yarn_L, 1.0f);
+            k_sess_win_kv_write_f16<<<2, 256, 0, s->stream>>>(s->d_win_kv, (int)L, pos, s->d_kv_normed);
+            /* Exact 4-source CSA2 Compressor at L in {2, 8, 14, 20} (d_h_q8 already holds Q8(d_xnorm)!) */
+            if (s->csa2_sidecar_loaded && (L == 2U || L == 8U || L == 14U || L == 20U)) {
+                int src_id = (L == 2U) ? 0 : (L == 8U) ? 1 : (L == 14U) ? 2 : 3;
+                k_sess_q8_matvec_dp4a<<<(512 + 7) / 8, 256, 0, s->stream>>>(
+                    s->d_csa2_wkv_q8[src_id], s->d_csa2_wkv_sc[src_id],
+                    s->d_h_q8, s->d_h_scale, 512, (int)H, s->d_comp_tmp_kv);
+                if (src_id < 3) {
+                    k_sess_q8_matvec_dp4a<<<(512 + 7) / 8, 256, 0, s->stream>>>(
+                        s->d_csa2_wgate_q8[src_id], s->d_csa2_wgate_sc[src_id],
+                        s->d_h_q8, s->d_h_scale, 512, (int)H, s->d_comp_tmp_sc);
+                    k_sess_comp_state_write<<<2, 256, 0, s->stream>>>(
+                        s->d_comp_kv_state, s->d_comp_sc_state, src_id, pos & 1,
+                        s->d_comp_tmp_kv, s->d_comp_tmp_sc);
+                    if ((pos & 1) == 1) {
+                        k_sess_comp_pool2_f32<<<2, 256, 0, s->stream>>>(
+                            s->d_comp_kv_state, s->d_comp_sc_state, src_id, s->d_comp_tmp_lat);
+                        k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                            s->d_comp_tmp_lat, s->d_csa2_norm[src_id], s->d_comp_tmp_kv, 512, 1e-20f);
+                        k_sess_interleaved_rope_64_yarn<<<1, 32, 0, s->stream>>>(
+                            s->d_comp_tmp_kv, pos - 1, 160000.0f, 1, 1.0f);
+                        k_sess_comp_kv_write_f16<<<2, 256, 0, s->stream>>>(
+                            s->d_comp_kv, s->csa2_max_comp_ctx, src_id, pos >> 1, s->d_comp_tmp_kv);
+                    }
+                } else {
+                    k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                        s->d_comp_tmp_kv, s->d_csa2_norm[3], s->d_comp_tmp_lat, 512, 1e-20f);
+                    k_sess_interleaved_rope_64_yarn<<<1, 32, 0, s->stream>>>(
+                        s->d_comp_tmp_lat, pos, 160000.0f, 1, 1.0f);
+                    k_sess_comp_kv_write_f16<<<2, 256, 0, s->stream>>>(
+                        s->d_comp_kv, s->csa2_max_comp_ctx, 3, pos, s->d_comp_tmp_lat);
+                }
+            }
+        } else {
+            k_sess_interleaved_rope_64<<<1, 32, 0, s->stream>>>(s->d_kv_normed, pos, 10000.0f);
+        }
         int kv_src_idx = (int)(L & 3U);
-        k_sess_kv_write_int4<<<1, 64, 0, s->stream>>>(s->d_kv_128k, s->d_kv_scales, s->d_kv_normed, kv_src_idx, pos);
+        if (s->d_kv_128k) {
+            k_sess_kv_write_int4<<<1, 64, 0, s->stream>>>(s->d_kv_128k, s->d_kv_scales, s->d_kv_normed, kv_src_idx, pos);
+        }
 
         /* Query path: wq_a -> q_norm */
         k_sess_q8_matvec_dp4a<<<(QL + 7) / 8, 256, 0, s->stream>>>(
@@ -3123,7 +3834,37 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
 
         int win = (L < 2U) ? 128 : 0;
         const uint8_t *dm_cur = NULL;
-        if (s->p8_mha64_active && s->h_v5_mha64_slabs[L]) {
+        if (s->mha4_active && (s->d_mha4_vram[L] || s->h_mha4_host[L])) {
+            /* Wave DS-S3: 100% VRAM-Resident Block-32 Q4 64-Head MHA64 + Fused 8-Group wo_a (0 B PCIe!) */
+            const Dsv41Mha64Q4Header *qh = &s->mha4_hdrs[L];
+            const uint8_t *dq_cur = s->d_mha4_vram[L];
+            if (!dq_cur) {
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_mha4_stage[0], s->h_mha4_host[L],
+                                             (size_t)qh->total_bytes, cudaMemcpyHostToDevice, s->stream));
+                dq_cur = s->d_mha4_stage[0];
+            }
+            k_sess_q4_b32_matvec_f32<<<(32768 + 7) / 8, 256, 0, s->stream>>>(
+                dq_cur + qh->off_wqb_q4, reinterpret_cast<const uint16_t *>(dq_cur + qh->off_wqb_sc),
+                s->d_qc_normed, 32768, (int)QL, s->d_q32768);
+            k_sess_interleaved_rope_64head_dir<<<64, 32, 0, s->stream>>>(
+                s->d_q32768, pos, rope_theta_L, use_yarn_L, 1.0f);
+            int csrc = (L < 2U) ? -1 : (L < 8U) ? 0 : (L < 14U) ? 1 : (L < 20U) ? 2 : 3;
+            int crat = (L < 2U) ? 0  : (L < 20U) ? 2 : 1;
+            int clen = (crat > 0 && s->csa2_sidecar_loaded) ? ((pos + 1) / crat) : 0;
+            k_sess_csa2_flashmla_64head_exact<<<64, 128, 0, s->stream>>>(
+                s->d_win_kv, s->d_comp_kv, s->csa2_max_comp_ctx,
+                s->d_kv_normed, s->d_q32768,
+                reinterpret_cast<const float *>(dl + lh->off_attn_sink),
+                (int)L, csrc, clen, pos, s->d_attn32768);
+            k_sess_interleaved_rope_64head_dir<<<64, 32, 0, s->stream>>>(
+                s->d_attn32768, pos, rope_theta_L, use_yarn_L, -1.0f);
+            k_sess_q4_b32_woa_grouped8_f32<<<(8192 + 7) / 8, 256, 0, s->stream>>>(
+                dq_cur + qh->off_woa_q4, reinterpret_cast<const uint16_t *>(dq_cur + qh->off_woa_sc),
+                s->d_attn32768, s->d_omid8192);
+            k_sess_q4_b32_matvec_f32<<<(H + 7) / 8, 256, 0, s->stream>>>(
+                dq_cur + qh->off_wob_q4, reinterpret_cast<const uint16_t *>(dq_cur + qh->off_wob_sc),
+                s->d_omid8192, (int)H, 8192, s->d_delta);
+        } else if (s->p8_mha64_active && s->h_v5_mha64_slabs[L]) {
             /* Phase 8 Win #3 & Phase 9 Win #2: Pinned Double-Buffered Async 64-Head CSA2/MLA + Engram! */
             const Dsv41Wp2V5Mha64Header *mh = (const Dsv41Wp2V5Mha64Header *)s->h_v5_mha64_slabs[L];
             if (s->p9_mha64_pinned) {
@@ -3143,16 +3884,32 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
                                              (size_t)mh->total_bytes, cudaMemcpyHostToDevice, s->stream));
                 dm_cur = s->d_mha64_slab_buf[0];
             }
-            /* wq_b_full [32768, 1280] -> 64-head interleaved RoPE -> 64-head parallel CSA2 FlashMLA */
+            /* wq_b_full [32768, 1280] -> 64-head interleaved YaRN RoPE -> 64-head CSA2 FlashMLA -> inverse RoPE */
             k_sess_q8_matvec_dp4a<<<(32768 + 7) / 8, 256, 0, s->stream>>>(
                 reinterpret_cast<const int8_t *>(dm_cur + mh->off_wqb_full_q8),
                 reinterpret_cast<const float  *>(dm_cur + mh->off_wqb_full_sc),
                 s->d_h_q8, s->d_h_scale, 32768, (int)QL, s->d_q32768);
-            k_sess_interleaved_rope_64head<<<64, 32, 0, s->stream>>>(s->d_q32768, pos, 10000.0f);
-            k_sess_csa2_flashmla_64head<<<64, 128, 0, s->stream>>>(
-                s->d_kv_128k, s->d_kv_scales, s->d_kv_normed, s->d_q32768,
-                reinterpret_cast<const float *>(dl + lh->off_attn_sink),
-                kv_src_idx, pos, win, s->d_attn32768);
+            if (s->csa2_exact_active) {
+                k_sess_interleaved_rope_64head_dir<<<64, 32, 0, s->stream>>>(
+                    s->d_q32768, pos, rope_theta_L, use_yarn_L, 1.0f);
+                int csrc = (L < 2U) ? -1 : (L < 8U) ? 0 : (L < 14U) ? 1 : (L < 20U) ? 2 : 3;
+                int crat = (L < 2U) ? 0  : (L < 20U) ? 2 : 1;
+                int clen = (crat > 0 && s->csa2_sidecar_loaded) ? ((pos + 1) / crat) : 0;
+                k_sess_csa2_flashmla_64head_exact<<<64, 128, 0, s->stream>>>(
+                    s->d_win_kv, s->d_comp_kv, s->csa2_max_comp_ctx,
+                    s->d_kv_normed, s->d_q32768,
+                    reinterpret_cast<const float *>(dl + lh->off_attn_sink),
+                    (int)L, csrc, clen, pos, s->d_attn32768);
+                /* Exact DeepSeek-V4.1 output inverse RoPE (un-rotates V back to canonical frame!) */
+                k_sess_interleaved_rope_64head_dir<<<64, 32, 0, s->stream>>>(
+                    s->d_attn32768, pos, rope_theta_L, use_yarn_L, -1.0f);
+            } else {
+                k_sess_interleaved_rope_64head<<<64, 32, 0, s->stream>>>(s->d_q32768, pos, 10000.0f);
+                k_sess_csa2_flashmla_64head<<<64, 128, 0, s->stream>>>(
+                    s->d_kv_128k, s->d_kv_scales, s->d_kv_normed, s->d_q32768,
+                    reinterpret_cast<const float *>(dl + lh->off_attn_sink),
+                    kv_src_idx, pos, win, s->d_attn32768);
+            }
             /* 8 grouped wo_a projections: group g [1024, 4096] x attn[g*4096..(g+1)*4096] -> omid[8192] */
             for (int g = 0; g < 8; g++) {
                 k_sess_quantize_h_q8<<<1, 256, 0, s->stream>>>(
@@ -3186,11 +3943,16 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
                 s->d_h_q8, s->d_h_scale, (int)H, (int)KV, s->d_delta);
         }
 
-        k_sess_sinkhorn_mix_4stream<<<20, 256, 0, s->stream>>>(
-            s->d_s0, s->d_s1, s->d_s2, s->d_s3, s->d_delta, s->d_comb16, s->d_post4, (int)H);
+        if (s->csa2_exact_active && s->d_pre_mix4) {
+            k_sess_sinkhorn_mix_4stream_exact<<<20, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3, s->d_delta, s->d_comb16, s->d_post4, (int)H);
+        } else {
+            k_sess_sinkhorn_mix_4stream<<<20, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3, s->d_delta, s->d_comb16, s->d_post4, (int)H);
+        }
 
-        /* Live Engram L1/L14 4-head O(1) gated injection (when MHA64+Engram slab is loaded!) */
-        if (s->p8_mha64_active && dm_cur && (L == 1U || L == 14U)) {
+        /* Live Engram L1/L14 4-head O(1) gated injection (legacy path only; exact path skips unhashed noise) */
+        if (!s->csa2_exact_active && s->p8_mha64_active && dm_cur && (L == 1U || L == 14U)) {
             const Dsv41Wp2V5Mha64Header *mh = (const Dsv41Wp2V5Mha64Header *)s->h_v5_mha64_slabs[L];
             k_sess_engram_inject<<<1, 256, 0, s->stream>>>(
                 reinterpret_cast<const float *>(dm_cur + mh->off_engram_k),
@@ -3202,10 +3964,20 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
         }
 
         /* 2c. Real weighted mHC FFN collapse + RMSNorm(ffn_norm, eps=1e-20) */
-        k_sess_sinkhorn_mhc_collapse<<<1, 256, 0, s->stream>>>(
-            s->d_s0, s->d_s1, s->d_s2, s->d_s3,
-            reinterpret_cast<const float *>(dl + lh->off_hc_ffn_base),
-            s->d_h, s->d_comb16, s->d_post4, (int)H);
+        if (s->csa2_exact_active && s->d_pre_mix4) {
+            k_sess_mhc_mixes_exact<<<1, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3,
+                s->mhc_fn_loaded ? s->d_mhc_ffn_fn_q8[L] : NULL,
+                s->mhc_fn_loaded ? s->d_mhc_ffn_fn_sc[L] : NULL,
+                reinterpret_cast<const float *>(dl + lh->off_hc_ffn_scale),
+                reinterpret_cast<const float *>(dl + lh->off_hc_ffn_base),
+                s->d_pre_mix4, s->d_h, s->d_comb16, s->d_post4, (int)H);
+        } else {
+            k_sess_sinkhorn_mhc_collapse<<<1, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3,
+                reinterpret_cast<const float *>(dl + lh->off_hc_ffn_base),
+                s->d_h, s->d_comb16, s->d_post4, (int)H);
+        }
         k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
             s->d_h, reinterpret_cast<const float *>(dl + lh->off_ffn_norm),
             s->d_xnorm, (int)H, 1e-20f);
@@ -3244,7 +4016,7 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
             reinterpret_cast<const float  *>(dl + lh->off_sh_w2_sc),
             s->d_h_q8, s->d_h_scale, (int)H, (int)I, s->d_ffn_out);
 
-        /* 2f. Unified Live 3-Tier Real Routed Experts (2-Way VRAM Cache + Batched io_uring O_DIRECT) */
+        /* 2f. Unified Live 3-Tier Real Routed Experts (Exact MXFP4 OR 2-Way VRAM Cache + Batched io_uring) */
         if (s->h_top_ids_pin && s->h_top_w_pin && s->exp_router_d2h) {
             SESS_CK_CUDA(cudaEventSynchronize(s->exp_router_d2h));
             memcpy(top_ids, s->h_top_ids_pin, sizeof(top_ids));
@@ -3258,6 +4030,161 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
             memcpy(l0_ids, top_ids, sizeof(l0_ids));
             memcpy(l0_w,   top_w,   sizeof(l0_w));
         }
+        if (s->mxfp4_idx_active && s->mxfp4_ram_slab && s->d_mxfp4_exact_buf) {
+            const size_t W_BYTES = 5898240U;
+            const size_t S_BYTES = 368640U;
+            const size_t E_BYTES = 3U * (W_BYTES + S_BYTES); /* 18,800,640 B */
+            const uint8_t *cpu_ptrs[6];
+            float          cpu_rw[6];
+            int            n_cpu_exp = 0;
+            const uint8_t *promo_h = NULL;
+            uint32_t       promo_key = 0U, promo_vslot = 0xFFFFFFFFU, promo_gidx = 0U;
+            if (s->cpu_cold_mxfp4 && s->h_xnorm_pin) {
+                SESS_CK_CUDA(cudaMemcpyAsync(s->h_xnorm_pin, s->d_xnorm, (size_t)H * sizeof(float),
+                                             cudaMemcpyDeviceToHost, s->h2d_stream));
+            }
+            for (int k = 0; k < 6; k++) {
+                uint32_t eid = top_ids[k];
+                if (eid >= s->mxfp4_n_experts) continue;
+                uint32_t gidx = L * s->mxfp4_n_experts + eid;
+                uint32_t key  = ((L + 1U) << 16) | (eid & 0xFFFFU);
+
+                /* Tier 0: Zero-Conflict O(1) Direct-Indexed Spare-VRAM Hot Exact MXFP4 Cache */
+                if (s->mxfp4_vram_cap > 0U && s->d_mxfp4_vram_slab && s->mxfp4_vram_map) {
+                    int32_t vhit = s->mxfp4_vram_map[gidx];
+                    if (vhit >= 0) {
+                        s->mxfp4_vram_lru[vhit] = 1U;
+                        s->mxfp4_vram_hits++;
+                        const uint8_t *d_w1 = s->d_mxfp4_vram_slab + (size_t)vhit * E_BYTES;
+                        const uint8_t *d_s1 = d_w1 + W_BYTES;
+                        const uint8_t *d_w3 = d_s1 + S_BYTES;
+                        const uint8_t *d_s3 = d_w3 + W_BYTES;
+                        const uint8_t *d_w2 = d_s3 + S_BYTES;
+                        const uint8_t *d_s2 = d_w2 + W_BYTES;
+                        k_sess_mxfp4_expert_gate_up_swiglu<<<(I + 7) / 8, 256, 0, s->stream>>>(
+                            d_w1, d_s1, d_w3, d_s3, s->d_xnorm, (int)I, (int)H, s->d_sh_mid);
+                        k_sess_mxfp4_expert_down_accum<<<(H + 7) / 8, 256, 0, s->stream>>>(
+                            d_w2, d_s2, s->d_sh_mid, (int)H, (int)I, top_w[k], s->d_ffn_out);
+                        real_routed_exec++;
+                        continue;
+                    }
+                }
+
+                /* Tier 1: Zero-Conflict O(1) Fully-Associative CLOCK Host RAM Cache */
+                int32_t rslot = s->mxfp4_ram_map[gidx];
+                if (rslot >= 0) {
+                    s->mxfp4_ram_lru[rslot] = 1U;
+                    s->mxfp4_ram_hits++;
+                } else {
+                    s->mxfp4_ram_misses++;
+                    uint32_t hand = s->mxfp4_ram_hand;
+                    uint32_t rcap = s->mxfp4_ram_cap;
+                    while (s->mxfp4_ram_lru[hand] != 0U) {
+                        s->mxfp4_ram_lru[hand] = 0U;
+                        hand++;
+                        if (hand >= rcap) hand = 0U;
+                    }
+                    rslot = (int32_t)hand;
+                    s->mxfp4_ram_hand = (hand + 1U >= rcap) ? 0U : (hand + 1U);
+                    uint32_t old_k = s->mxfp4_ram_keys[rslot];
+                    if (old_k != 0U) {
+                        uint32_t ol = (old_k >> 16) - 1U;
+                        uint32_t oe = old_k & 0xFFFFU;
+                        if (ol < s->mxfp4_n_layers && oe < s->mxfp4_n_experts) {
+                            s->mxfp4_ram_map[ol * s->mxfp4_n_experts + oe] = -1;
+                        }
+                    }
+                    uint8_t *dst = s->mxfp4_ram_slab + (size_t)rslot * E_BYTES;
+                    const uint8_t *rec = s->mxfp4_recs + (size_t)gidx * 56U;
+                    uint32_t sh_id = 0U;
+                    uint64_t offs[6];
+                    memcpy(&sh_id, rec, 4);
+                    memcpy(offs, rec + 8, 48);
+                    int sfd = (sh_id < s->mxfp4_n_shards) ? s->mxfp4_shard_fds[sh_id] : -1;
+                    if (sfd < 0) continue;
+                    size_t lens[6] = { W_BYTES, S_BYTES, W_BYTES, S_BYTES, W_BYTES, S_BYTES };
+                    size_t cur_off = 0U;
+                    int ok_rd = 1;
+                    for (int p_i = 0; p_i < 6; p_i++) {
+                        if (sess_pread_all(sfd, dst + cur_off, lens[p_i], offs[p_i]) != 0) { ok_rd = 0; break; }
+                        cur_off += lens[p_i];
+                    }
+                    if (!ok_rd) continue;
+                    s->mxfp4_ram_keys[rslot] = key;
+                    s->mxfp4_ram_lru[rslot]  = 1U;
+                    s->mxfp4_ram_map[gidx]   = rslot;
+                    if (s->mxfp4_ram_hitcnt) s->mxfp4_ram_hitcnt[rslot] = 0U;
+                }
+                if (s->mxfp4_ram_hitcnt && s->mxfp4_ram_hitcnt[rslot] < 255U) s->mxfp4_ram_hitcnt[rslot]++;
+                const uint8_t *h_exp = s->mxfp4_ram_slab + (size_t)rslot * E_BYTES;
+                if (s->mxfp4_vram_cap > 0U && !promo_h && s->mxfp4_ram_hitcnt && s->mxfp4_ram_hitcnt[rslot] >= 3U) {
+                    uint32_t vh = s->mxfp4_vram_hand;
+                    uint32_t vc = s->mxfp4_vram_cap;
+                    for (uint32_t tries = 0; tries < vc * 2U; tries++) {
+                        if (s->mxfp4_vram_lru[vh] == 0U) {
+                            uint32_t old_k = s->mxfp4_vram_keys[vh];
+                            int active_now = 0;
+                            for (int kk = 0; kk < 6; kk++) {
+                                if ((((L + 1U) << 16) | (top_ids[kk] & 0xFFFFU)) == old_k) { active_now = 1; break; }
+                            }
+                            if (!active_now) {
+                                promo_h = h_exp;
+                                promo_key = key;
+                                promo_vslot = vh;
+                                promo_gidx = gidx;
+                                s->mxfp4_vram_hand = (vh + 1U >= vc) ? 0U : (vh + 1U);
+                                break;
+                            }
+                        } else {
+                            s->mxfp4_vram_lru[vh] = 0U;
+                        }
+                        vh = (vh + 1U >= vc) ? 0U : (vh + 1U);
+                    }
+                }
+                if (s->cpu_cold_mxfp4 && s->h_xnorm_pin && s->h_routed_pin) {
+                    cpu_ptrs[n_cpu_exp] = h_exp;
+                    cpu_rw[n_cpu_exp]   = top_w[k];
+                    n_cpu_exp++;
+                } else {
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_mxfp4_exact_buf, h_exp, E_BYTES, cudaMemcpyHostToDevice, s->stream));
+                    const uint8_t *d_w1 = s->d_mxfp4_exact_buf;
+                    const uint8_t *d_s1 = d_w1 + W_BYTES;
+                    const uint8_t *d_w3 = d_s1 + S_BYTES;
+                    const uint8_t *d_s3 = d_w3 + W_BYTES;
+                    const uint8_t *d_w2 = d_s3 + S_BYTES;
+                    const uint8_t *d_s2 = d_w2 + W_BYTES;
+                    k_sess_mxfp4_expert_gate_up_swiglu<<<(I + 7) / 8, 256, 0, s->stream>>>(
+                        d_w1, d_s1, d_w3, d_s3, s->d_xnorm, (int)I, (int)H, s->d_sh_mid);
+                    k_sess_mxfp4_expert_down_accum<<<(H + 7) / 8, 256, 0, s->stream>>>(
+                        d_w2, d_s2, s->d_sh_mid, (int)H, (int)I, top_w[k], s->d_ffn_out);
+                }
+                real_routed_exec++;
+            }
+            if (s->cpu_cold_mxfp4 && n_cpu_exp > 0 && s->h_xnorm_pin && s->h_routed_pin) {
+                SESS_CK_CUDA(cudaStreamSynchronize(s->h2d_stream));
+                memset(s->h_routed_pin, 0, (size_t)H * sizeof(float));
+                dsv41_cpu_mxfp4_eval_layer_experts(cpu_ptrs, cpu_rw, n_cpu_exp, s->h_xnorm_pin, (int)H, (int)I, s->h_routed_pin);
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_cpu_tmp, s->h_routed_pin, (size_t)H * sizeof(float),
+                                             cudaMemcpyHostToDevice, s->stream));
+                k_sess_add_scaled_f32<<<(H + 255) / 256, 256, 0, s->stream>>>(s->d_ffn_out, s->d_cpu_tmp, 1.0f, (int)H);
+            }
+            if (promo_h && promo_vslot != 0xFFFFFFFFU && s->d_mxfp4_vram_slab && s->mxfp4_vram_map) {
+                uint32_t old_k = s->mxfp4_vram_keys[promo_vslot];
+                if (old_k != 0U) {
+                    uint32_t ol = (old_k >> 16) - 1U;
+                    uint32_t oe = old_k & 0xFFFFU;
+                    if (ol < s->mxfp4_n_layers && oe < s->mxfp4_n_experts) {
+                        s->mxfp4_vram_map[ol * s->mxfp4_n_experts + oe] = -1;
+                    }
+                }
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_mxfp4_vram_slab + (size_t)promo_vslot * E_BYTES,
+                                             promo_h, E_BYTES, cudaMemcpyHostToDevice, s->stream));
+                s->mxfp4_vram_keys[promo_vslot] = promo_key;
+                s->mxfp4_vram_lru[promo_vslot]  = 1U;
+                s->mxfp4_vram_map[promo_gidx]   = (int32_t)promo_vslot;
+                s->mxfp4_vram_promotes++;
+            }
+        } else {
         uint16_t top_slots[6];
         for (int k = 0; k < 6; k++) top_slots[k] = lh->expert_slot_map[top_ids[k]];
         sess_v5_prefetch_cold_experts_layer(s, L, top_ids, top_slots, 6);
@@ -3323,24 +4250,38 @@ static int sess_v5_execute_one_token(Dsv41GpuSession *s, uint32_t token_id, int 
             }
             real_routed_exec++;
         }
+        } /* end else (non-mxfp4-index path) */
 
         /* 2g. Real weighted mHC FFN 4-stream mix */
-        k_sess_sinkhorn_mix_4stream<<<20, 256, 0, s->stream>>>(
-            s->d_s0, s->d_s1, s->d_s2, s->d_s3, s->d_ffn_out, s->d_comb16, s->d_post4, (int)H);
+        if (s->csa2_exact_active && s->d_pre_mix4) {
+            k_sess_sinkhorn_mix_4stream_exact<<<20, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3, s->d_ffn_out, s->d_comb16, s->d_post4, (int)H);
+        } else {
+            k_sess_sinkhorn_mix_4stream<<<20, 256, 0, s->stream>>>(
+                s->d_s0, s->d_s1, s->d_s2, s->d_s3, s->d_ffn_out, s->d_comb16, s->d_post4, (int)H);
+        }
     }
 
-    /* 3. Final Real RMSNorm(norm.weight, eps=1e-20) on d_s0 */
-    k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(s->d_s0, s->d_v5_final_norm, s->d_xnorm, (int)H, 1e-20f);
+    /* 3. Final Real RMSNorm(norm.weight, eps=1e-20) on exact final hc_pre(h, pre_mix) */
+    if (s->csa2_exact_active && s->d_pre_mix4) {
+        k_sess_mhc_final_collapse<<<20, 256, 0, s->stream>>>(
+            s->d_s0, s->d_s1, s->d_s2, s->d_s3, s->d_pre_mix4, s->d_h, (int)H);
+        k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(s->d_h, s->d_v5_final_norm, s->d_xnorm, (int)H, 1e-20f);
+    } else {
+        k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(s->d_s0, s->d_v5_final_norm, s->d_xnorm, (int)H, 1e-20f);
+    }
     if (out_final_hidden_opt) {
         SESS_CK_CUDA(cudaMemcpyAsync(out_final_hidden_opt, s->d_xnorm, (size_t)H * sizeof(float),
                                      cudaMemcpyDeviceToHost, s->stream));
     }
     k_sess_quantize_h_q8<<<1, 256, 0, s->stream>>>(s->d_xnorm, s->d_h_q8, s->d_h_scale, (int)H);
 
-    /* 4. Full-Vocab lm_head Projection + GPU Sample (Merlin Funnel <= 2 ms OR Full Chunk Scan) */
-    if (sess_v5_lm_head_sample(s, H, pos, p, recent_host, n_recent, out_sample) != 0) return -11;
+    /* 4. Full-Vocab lm_head Projection + GPU Sample (skipped during prompt prefill when out_sample == NULL!) */
+    if (out_sample != NULL) {
+        if (sess_v5_lm_head_sample(s, H, pos, p, recent_host, n_recent, out_sample) != 0) return -11;
+    }
 
-    if (out_rcpt_opt) {
+    if (out_rcpt_opt && out_sample != NULL) {
         out_rcpt_opt->v5_real_weights_bound        = 1;
         out_rcpt_opt->null_weight_fallbacks        = 0U;
         out_rcpt_opt->layers_executed              = s->v5_n_layers;
@@ -4712,11 +5653,61 @@ extern "C" void jolt_dsv41_session_destroy(Dsv41GpuSession *s) {
     for (uint32_t L = 0; L < SESS_V5_MAX_LAYERS; L++) {
         if (s->d_v5_n4_centroids_vram[L]) cudaFree(s->d_v5_n4_centroids_vram[L]);
     }
+    if (s->d_win_kv) cudaFree(s->d_win_kv);
+    if (s->d_win_kv_snap) cudaFree(s->d_win_kv_snap);
+    if (s->d_comp_kv) cudaFree(s->d_comp_kv);
+    if (s->d_comp_kv_snap) cudaFree(s->d_comp_kv_snap);
+    if (s->d_comp_kv_state) cudaFree(s->d_comp_kv_state);
+    if (s->d_comp_sc_state) cudaFree(s->d_comp_sc_state);
+    if (s->d_comp_kv_state_snap) cudaFree(s->d_comp_kv_state_snap);
+    if (s->d_comp_sc_state_snap) cudaFree(s->d_comp_sc_state_snap);
+    if (s->d_comp_tmp_kv) cudaFree(s->d_comp_tmp_kv);
+    if (s->d_comp_tmp_sc) cudaFree(s->d_comp_tmp_sc);
+    if (s->d_comp_tmp_lat) cudaFree(s->d_comp_tmp_lat);
+    for (int i = 0; i < 4; i++) {
+        if (s->d_csa2_norm[i]) cudaFree(s->d_csa2_norm[i]);
+        if (s->d_csa2_wkv_q8[i]) cudaFree(s->d_csa2_wkv_q8[i]);
+        if (s->d_csa2_wkv_sc[i]) cudaFree(s->d_csa2_wkv_sc[i]);
+        if (s->d_csa2_wgate_q8[i]) cudaFree(s->d_csa2_wgate_q8[i]);
+        if (s->d_csa2_wgate_sc[i]) cudaFree(s->d_csa2_wgate_sc[i]);
+    }
     free(s->h_v5_embed_f16);
     free(s->h_v5_lm_head);
     free(s->h_exp_io_buf);
     free(s->h_exp_cache_slab);
     free(s->h_exp_cache_keys);
+    free(s->mxfp4_ram_hitcnt);
+    free(s->mxfp4_ram_map);
+    free(s->mxfp4_vram_keys);
+    free(s->mxfp4_vram_lru);
+    free(s->mxfp4_vram_map);
+    if (s->d_mxfp4_vram_slab) cudaFree(s->d_mxfp4_vram_slab);
+    if (s->d_chk_s0) cudaFree(s->d_chk_s0);
+    if (s->d_chk_s1) cudaFree(s->d_chk_s1);
+    if (s->d_chk_s2) cudaFree(s->d_chk_s2);
+    if (s->d_chk_s3) cudaFree(s->d_chk_s3);
+    if (s->d_chk_pre4) cudaFree(s->d_chk_pre4);
+    if (s->d_chk_h) cudaFree(s->d_chk_h);
+    if (s->d_chk_xnorm) cudaFree(s->d_chk_xnorm);
+    if (s->d_chk_delta) cudaFree(s->d_chk_delta);
+    if (s->d_chk_ffn) cudaFree(s->d_chk_ffn);
+    if (s->d_chk_qc_norm) cudaFree(s->d_chk_qc_norm);
+    if (s->d_chk_q32k) cudaFree(s->d_chk_q32k);
+    if (s->d_chk_attn32k) cudaFree(s->d_chk_attn32k);
+    if (s->d_chk_omid8k) cudaFree(s->d_chk_omid8k);
+    if (s->d_chk_comb) cudaFree(s->d_chk_comb);
+    if (s->d_chk_post) cudaFree(s->d_chk_post);
+    if (s->h_chk_xnorm_pin) cudaFreeHost(s->h_chk_xnorm_pin);
+    if (s->h_chk_routed_pin) cudaFreeHost(s->h_chk_routed_pin);
+    free(s->h_chk_exp_tmp);
+    for (int b = 1; b < 4; b++) {
+        if (s->d_br_win_kv[b]) cudaFree(s->d_br_win_kv[b]);
+        if (s->d_br_comp_kv_st[b]) cudaFree(s->d_br_comp_kv_st[b]);
+        if (s->d_br_comp_sc_st[b]) cudaFree(s->d_br_comp_sc_st[b]);
+    }
+    for (int b = 0; b < 4; b++) {
+        if (s->d_br_comp_suf[b]) cudaFree(s->d_br_comp_suf[b]);
+    }
     if (s->d_kv_128k) cudaFree(s->d_kv_128k);
     if (s->d_kv_scales) cudaFree(s->d_kv_scales);
     if (s->d_kv_prefix_xor) cudaFree(s->d_kv_prefix_xor);
@@ -5652,9 +6643,1368 @@ extern "C" int jolt_dsv41_verify_phase10_mtp3_real(Dsv41GpuSession *s, uint32_t 
     return out_rcpt->ok ? 0 : -6;
 }
 
+/* Wave DS1: Attach HWM1/CSA2/DAAT 4-Source Compressor sidecar & allocate exact CSA2 KV cavities */
+static int jolt_dsv41_attach_csa2_sidecar(Dsv41GpuSession *s, const char *sidecar_path) {
+    if (!s) return -1;
+    s->csa2_max_comp_ctx = 8192;
+    if (!s->d_win_kv) {
+        SESS_CK_CUDA(cudaMalloc(&s->d_win_kv,      40ULL * 128ULL * 512ULL * sizeof(__half)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_win_kv_snap, 40ULL * 128ULL * 512ULL * sizeof(__half)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_kv,      4ULL * (size_t)s->csa2_max_comp_ctx * 512ULL * sizeof(__half)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_kv_snap, 4ULL * (size_t)s->csa2_max_comp_ctx * 512ULL * sizeof(__half)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_kv_state,      3ULL * 2ULL * 512ULL * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_sc_state,      3ULL * 2ULL * 512ULL * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_kv_state_snap, 3ULL * 2ULL * 512ULL * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_sc_state_snap, 3ULL * 2ULL * 512ULL * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_tmp_kv,  512ULL * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_tmp_sc,  512ULL * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_comp_tmp_lat, 512ULL * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_pre_mix4,     4ULL   * sizeof(float)));
+    }
+    s->csa2_exact_active = 1;
+    if (!sidecar_path || !sidecar_path[0]) return 0;
+
+    FILE *f = fopen(sidecar_path, "rb");
+    if (!f) return -2;
+    uint8_t hdr64[64];
+    if (fread(hdr64, 1, 64, f) != 64) { fclose(f); return -3; }
+    if (memcmp(hdr64, "HWM1CSA2", 8) != 0 || memcmp(hdr64 + 28, "DAAT", 4) != 0) { fclose(f); return -4; }
+    uint32_t ver = 0, n_sources = 0, pay_bytes = 0, want_mac = 0, n_mhc = 0;
+    memcpy(&ver,       hdr64 + 8,  4);
+    memcpy(&n_sources, hdr64 + 12, 4);
+    memcpy(&pay_bytes, hdr64 + 24, 4);
+    memcpy(&want_mac,  hdr64 + 32, 4);
+    memcpy(&n_mhc,     hdr64 + 36, 4);
+    if (n_sources != 4U || pay_bytes < 256U) { fclose(f); return -5; }
+    uint8_t *pay = (uint8_t *)malloc(pay_bytes);
+    if (!pay || fread(pay, 1, pay_bytes, f) != pay_bytes) { free(pay); fclose(f); return -6; }
+    fclose(f);
+
+    uint32_t mac = dsv41_mac32_step(0x43534132U ^ n_sources, pay_bytes);
+    const uint32_t *p32 = (const uint32_t *)pay;
+    size_t n32 = (size_t)pay_bytes / 4U;
+    for (size_t i = 0; i < n32; i += 257U) mac = dsv41_mac32_step(mac, p32[i]);
+    if (mac != want_mac) {
+        fprintf(stderr, "[dsv41] CSA2 sidecar MAC32 mismatch: got=0x%08x want=0x%08x\n", mac, want_mac);
+        free(pay);
+        return -7;
+    }
+
+    size_t off = 0U;
+    for (uint32_t si = 0; si < 4U; si++) {
+        uint32_t rec[16];
+        memcpy(rec, pay + off, 64); off += 64U;
+        uint32_t has_gate = rec[2];
+        size_t nb = 512U * sizeof(float);
+        size_t wb = 512U * 5120U;
+        size_t sb = 512U * sizeof(float);
+        SESS_CK_CUDA(cudaMalloc(&s->d_csa2_norm[si], nb));
+        SESS_CK_CUDA(cudaMalloc(&s->d_csa2_wkv_q8[si], wb));
+        SESS_CK_CUDA(cudaMalloc(&s->d_csa2_wkv_sc[si], sb));
+        SESS_CK_CUDA(cudaMemcpy(s->d_csa2_norm[si],   pay + off, nb, cudaMemcpyHostToDevice)); off += nb;
+        SESS_CK_CUDA(cudaMemcpy(s->d_csa2_wkv_q8[si], pay + off, wb, cudaMemcpyHostToDevice)); off += wb;
+        SESS_CK_CUDA(cudaMemcpy(s->d_csa2_wkv_sc[si], pay + off, sb, cudaMemcpyHostToDevice)); off += sb;
+        if (has_gate) {
+            SESS_CK_CUDA(cudaMalloc(&s->d_csa2_wgate_q8[si], wb));
+            SESS_CK_CUDA(cudaMalloc(&s->d_csa2_wgate_sc[si], sb));
+            SESS_CK_CUDA(cudaMemcpy(s->d_csa2_wgate_q8[si], pay + off, wb, cudaMemcpyHostToDevice)); off += wb;
+            SESS_CK_CUDA(cudaMemcpy(s->d_csa2_wgate_sc[si], pay + off, sb, cudaMemcpyHostToDevice)); off += sb;
+        }
+    }
+    if (ver >= 2U && n_mhc >= s->v5_n_layers && n_mhc <= SESS_V5_MAX_LAYERS) {
+        size_t fn_wb = 24U * 20480U;
+        size_t fn_sb = 24U * sizeof(float);
+        for (uint32_t L = 0; L < n_mhc; L++) {
+            SESS_CK_CUDA(cudaMalloc(&s->d_mhc_attn_fn_q8[L], fn_wb));
+            SESS_CK_CUDA(cudaMalloc(&s->d_mhc_attn_fn_sc[L], fn_sb));
+            SESS_CK_CUDA(cudaMalloc(&s->d_mhc_ffn_fn_q8[L],  fn_wb));
+            SESS_CK_CUDA(cudaMalloc(&s->d_mhc_ffn_fn_sc[L],  fn_sb));
+            SESS_CK_CUDA(cudaMemcpy(s->d_mhc_attn_fn_q8[L], pay + off, fn_wb, cudaMemcpyHostToDevice)); off += fn_wb;
+            SESS_CK_CUDA(cudaMemcpy(s->d_mhc_attn_fn_sc[L], pay + off, fn_sb, cudaMemcpyHostToDevice)); off += fn_sb;
+            SESS_CK_CUDA(cudaMemcpy(s->d_mhc_ffn_fn_q8[L],  pay + off, fn_wb, cudaMemcpyHostToDevice)); off += fn_wb;
+            SESS_CK_CUDA(cudaMemcpy(s->d_mhc_ffn_fn_sc[L],  pay + off, fn_sb, cudaMemcpyHostToDevice)); off += fn_sb;
+        }
+        s->mhc_fn_loaded = 1;
+    }
+    free(pay);
+    s->csa2_sidecar_loaded = 1;
+    return 0;
+}
+
+static int jolt_dsv41_attach_mha64_sidecar(Dsv41GpuSession *s, const char *mha64_path) {
+    if (!s || !mha64_path || !mha64_path[0]) return 0;
+    if (s->p8_mha64_active) return 0;
+    int fd = open(mha64_path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t hdr64[64];
+    if (sess_pread_all(fd, hdr64, 64U, 0ULL) != 0 ||
+        memcmp(hdr64, "HWM1MHA6", 8) != 0 || memcmp(hdr64 + 28, "DAAT", 4) != 0) {
+        close(fd);
+        return -2;
+    }
+    uint32_t nl = 0, stride = 0;
+    memcpy(&nl,     hdr64 + 12, 4);
+    memcpy(&stride, hdr64 + 16, 4);
+    if (nl < s->v5_n_layers || stride < 1024U) { close(fd); return -3; }
+
+    s->p9_mha64_pinned = 1;
+    for (uint32_t L = 0; L < s->v5_n_layers; L++) {
+        if (s->p9_mha64_pinned) {
+            if (cudaHostAlloc(&s->h_v5_mha64_slabs[L], (size_t)stride, cudaHostAllocDefault) != cudaSuccess) {
+                for (uint32_t k = 0; k < L; k++) {
+                    uint8_t *tmp_c = (uint8_t *)malloc((size_t)stride);
+                    if (tmp_c) memcpy(tmp_c, s->h_v5_mha64_slabs[k], (size_t)stride);
+                    cudaFreeHost(s->h_v5_mha64_slabs[k]);
+                    s->h_v5_mha64_slabs[k] = tmp_c;
+                }
+                s->p9_mha64_pinned = 0;
+                s->h_v5_mha64_slabs[L] = (uint8_t *)malloc((size_t)stride);
+            }
+        } else {
+            s->h_v5_mha64_slabs[L] = (uint8_t *)malloc((size_t)stride);
+        }
+        if (!s->h_v5_mha64_slabs[L] ||
+            sess_pread_all(fd, s->h_v5_mha64_slabs[L], (size_t)stride, 64ULL + (uint64_t)L * (uint64_t)stride) != 0) {
+            close(fd); return -4;
+        }
+        const Dsv41Wp2V5Mha64Header *mh = (const Dsv41Wp2V5Mha64Header *)s->h_v5_mha64_slabs[L];
+        uint32_t mmac = dsv41_mac32_step(mh->magic ^ mh->layer_id, mh->total_bytes);
+        const uint32_t *m32 = (const uint32_t *)(s->h_v5_mha64_slabs[L] + sizeof(Dsv41Wp2V5Mha64Header));
+        size_t mn32 = ((size_t)mh->total_bytes - sizeof(Dsv41Wp2V5Mha64Header)) / 4U;
+        for (size_t i = 0; i < mn32; i += 257U) mmac = dsv41_mac32_step(mmac, m32[i]);
+        if (mh->magic != 0x4D484136U || mmac != mh->mha64_mac32) {
+            fprintf(stderr, "ERROR: MHA64 sidecar layer %u MAC32 mismatch\n", L);
+            close(fd); return -5;
+        }
+    }
+    close(fd);
+    for (int b = 0; b < 2; b++) {
+        SESS_CK_CUDA(cudaMalloc(&s->d_mha64_slab_buf[b], (size_t)stride));
+        SESS_CK_CUDA(cudaEventCreateWithFlags(&s->mha64_done[b], cudaEventDisableTiming));
+        SESS_CK_CUDA(cudaEventCreateWithFlags(&s->mha64_comp_done[b], cudaEventDisableTiming));
+    }
+    s->d_mha64_slab = s->d_mha64_slab_buf[0];
+    if (!s->d_q32768)    SESS_CK_CUDA(cudaMalloc(&s->d_q32768,    32768U * sizeof(float)));
+    if (!s->d_attn32768) SESS_CK_CUDA(cudaMalloc(&s->d_attn32768, 32768U * sizeof(float)));
+    if (!s->d_omid8192)  SESS_CK_CUDA(cudaMalloc(&s->d_omid8192,  8192U  * sizeof(float)));
+    if (!s->d_tmp8192_q8)SESS_CK_CUDA(cudaMalloc(&s->d_tmp8192_q8,8192U));
+    s->p8_mha64_active = 1;
+    return 0;
+}
+
+static int jolt_dsv41_attach_mxfp4_index(Dsv41GpuSession *s, const char *idx_path, const char *model_dir, int ram_slots) {
+    if (!s || !idx_path || !idx_path[0] || !model_dir || !model_dir[0]) return 0;
+    /* Reclaim lossy N3a VRAM cache, N4 centroids, and legacy INT4 128K KV (~3.93 GiB VRAM freed!) */
+    if (s->d_exp_vram_slab) {
+        cudaFree(s->d_exp_vram_slab); s->d_exp_vram_slab = NULL;
+        s->d_exp_vram_cap = 0U;
+    }
+    for (uint32_t L = 0; L < SESS_V5_MAX_LAYERS; L++) {
+        if (s->d_v5_n4_centroids_vram[L]) { cudaFree(s->d_v5_n4_centroids_vram[L]); s->d_v5_n4_centroids_vram[L] = NULL; }
+    }
+    s->d_v5_n4_all_vram = 0;
+    if (s->d_kv_128k)   { cudaFree(s->d_kv_128k);   s->d_kv_128k   = NULL; }
+    if (s->d_kv_scales) { cudaFree(s->d_kv_scales); s->d_kv_scales = NULL; }
+    if (s->h_exp_cache_slab) { free(s->h_exp_cache_slab); s->h_exp_cache_slab = NULL; s->h_exp_cache_cap = 0U; }
+
+    FILE *f = fopen(idx_path, "rb");
+    if (!f) return -1;
+    uint8_t hdr64[64];
+    if (fread(hdr64, 1, 64, f) != 64) { fclose(f); return -2; }
+    if (memcmp(hdr64, "HWM1MXI4", 8) != 0 || memcmp(hdr64 + 32, "DAAT", 4) != 0) { fclose(f); return -3; }
+    uint32_t nl = 0, ne = 0, ns = 0, pay_b = 0, rec_b = 0, want_mac = 0;
+    memcpy(&nl,       hdr64 + 12, 4);
+    memcpy(&ne,       hdr64 + 16, 4);
+    memcpy(&ns,       hdr64 + 20, 4);
+    memcpy(&pay_b,    hdr64 + 24, 4);
+    memcpy(&rec_b,    hdr64 + 28, 4);
+    memcpy(&want_mac, hdr64 + 36, 4);
+    if (nl < s->v5_n_layers || ne != 384U || ns == 0U || ns > 64U || rec_b != 56U) { fclose(f); return -4; }
+    uint8_t *pay = (uint8_t *)malloc(pay_b);
+    if (!pay || fread(pay, 1, pay_b, f) != pay_b) { free(pay); fclose(f); return -5; }
+    fclose(f);
+
+    uint32_t mac = dsv41_mac32_step(0x4D584934U ^ nl, pay_b);
+    const uint32_t *p32 = (const uint32_t *)pay;
+    size_t n32 = (size_t)pay_b / 4U;
+    for (size_t i = 0; i < n32; i += 37U) mac = dsv41_mac32_step(mac, p32[i]);
+    if (mac != want_mac) {
+        fprintf(stderr, "[dsv41] MXFP4 index MAC32 mismatch: got=0x%08x want=0x%08x\n", mac, want_mac);
+        free(pay); return -6;
+    }
+
+    for (uint32_t i = 0; i < 64U; i++) s->mxfp4_shard_fds[i] = -1;
+    for (uint32_t i = 0; i < ns; i++) {
+        char sh_name[65];
+        memcpy(sh_name, pay + (size_t)i * 64U, 64U);
+        sh_name[64] = '\0';
+        char fullp[1024];
+        snprintf(fullp, sizeof(fullp), "%s/%s", model_dir, sh_name);
+        s->mxfp4_shard_fds[i] = open(fullp, O_RDONLY);
+        if (s->mxfp4_shard_fds[i] < 0) {
+            fprintf(stderr, "[dsv41] failed opening shard %s\n", fullp);
+            free(pay); return -7;
+        }
+    }
+    size_t recs_b = (size_t)nl * (size_t)ne * 56U;
+    s->mxfp4_recs = (uint8_t *)malloc(recs_b);
+    if (!s->mxfp4_recs) { free(pay); return -8; }
+    memcpy(s->mxfp4_recs, pay + (size_t)ns * 64U, recs_b);
+    free(pay);
+
+    uint32_t rcap = (ram_slots < 256) ? 256U : (uint32_t)ram_slots;
+    if (rcap > 5632U) rcap = 5632U;
+    const size_t E_BYTES = 18800640U;
+    s->mxfp4_ram_slab   = (uint8_t *)malloc((size_t)rcap * E_BYTES);
+    s->mxfp4_ram_keys   = (uint32_t *)calloc((size_t)rcap, sizeof(uint32_t));
+    s->mxfp4_ram_lru    = (uint8_t *)calloc((size_t)rcap, sizeof(uint8_t));
+    s->mxfp4_ram_hitcnt = (uint8_t *)calloc((size_t)rcap, sizeof(uint8_t));
+    s->mxfp4_ram_map    = (int32_t *)malloc((size_t)nl * (size_t)ne * sizeof(int32_t));
+    if (!s->mxfp4_ram_slab || !s->mxfp4_ram_keys || !s->mxfp4_ram_lru || !s->mxfp4_ram_hitcnt || !s->mxfp4_ram_map) return -9;
+    for (size_t i = 0; i < (size_t)nl * (size_t)ne; i++) s->mxfp4_ram_map[i] = -1;
+    s->mxfp4_ram_hand = 0U;
+    SESS_CK_CUDA(cudaMalloc(&s->d_mxfp4_exact_buf, E_BYTES));
+    s->mxfp4_n_layers   = nl;
+    s->mxfp4_n_experts  = ne;
+    s->mxfp4_n_shards   = ns;
+    s->mxfp4_ram_cap    = rcap;
+    s->mxfp4_idx_active = 1;
+    return 0;
+}
+
+static int jolt_dsv41_attach_mha64_q4_sidecar(Dsv41GpuSession *s, const char *q4_path) {
+    if (!s || !q4_path || !q4_path[0]) return 0;
+    int fd = open(q4_path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t hdr64[64];
+    if (sess_pread_all(fd, hdr64, 64U, 0ULL) != 0 ||
+        memcmp(hdr64, "HWM1MHA4", 8) != 0 || memcmp(hdr64 + 28, "DAAT", 4) != 0) {
+        close(fd); return -2;
+    }
+    uint32_t nl = 0, stride = 0;
+    memcpy(&nl, hdr64 + 12, 4);
+    memcpy(&stride, hdr64 + 16, 4);
+    if (nl < s->v5_n_layers || stride != 66060352U) { close(fd); return -3; }
+
+    uint8_t *tmp = (uint8_t *)malloc((size_t)stride);
+    if (!tmp) { close(fd); return -4; }
+
+    /* Reserve 960 MiB VRAM safety margin (leaves room for CSA2 + KV + scratch <= 6.5 GiB!) */
+    const size_t kVramReserve = 960ULL * 1024ULL * 1024ULL;
+    uint32_t pinned_vram = 0U;
+    int need_stage = 0;
+
+    for (uint32_t L = 0; L < s->v5_n_layers; L++) {
+        if (sess_pread_all(fd, tmp, (size_t)stride, 64ULL + (uint64_t)L * (uint64_t)stride) != 0) {
+            free(tmp); close(fd); return -5;
+        }
+        const Dsv41Mha64Q4Header *qh = (const Dsv41Mha64Q4Header *)tmp;
+        uint32_t mmac = dsv41_mac32_step(qh->magic ^ qh->layer_id, qh->total_bytes);
+        const uint32_t *m32 = (const uint32_t *)(tmp + sizeof(Dsv41Mha64Q4Header));
+        size_t mn32 = ((size_t)qh->total_bytes - sizeof(Dsv41Mha64Q4Header)) / 4U;
+        for (size_t i = 0; i < mn32; i += 257U) mmac = dsv41_mac32_step(mmac, m32[i]);
+        if (qh->magic != 0x3441484DU || mmac != qh->mha4_mac32) {
+            fprintf(stderr, "ERROR: MHA64 Q4 layer %u MAC32 mismatch\n", L);
+            free(tmp); close(fd); return -6;
+        }
+        s->mha4_hdrs[L] = *qh;
+
+        size_t vf = 0, vt = 0;
+        if (cudaMemGetInfo(&vf, &vt) == cudaSuccess && vf > (size_t)stride + kVramReserve &&
+            cudaMalloc(&s->d_mha4_vram[L], (size_t)stride) == cudaSuccess) {
+            SESS_CK_CUDA(cudaMemcpy(s->d_mha4_vram[L], tmp, (size_t)stride, cudaMemcpyHostToDevice));
+            pinned_vram++;
+        } else {
+            s->d_mha4_vram[L] = NULL;
+            s->h_mha4_host[L] = (uint8_t *)malloc((size_t)stride);
+            if (!s->h_mha4_host[L]) { free(tmp); close(fd); return -7; }
+            memcpy(s->h_mha4_host[L], tmp, (size_t)stride);
+            need_stage = 1;
+        }
+    }
+    free(tmp);
+    close(fd);
+    if (need_stage) {
+        SESS_CK_CUDA(cudaMalloc(&s->d_mha4_stage[0], (size_t)stride));
+    }
+    if (!s->d_q32768)    SESS_CK_CUDA(cudaMalloc(&s->d_q32768,    32768U * sizeof(float)));
+    if (!s->d_attn32768) SESS_CK_CUDA(cudaMalloc(&s->d_attn32768, 32768U * sizeof(float)));
+    if (!s->d_omid8192)  SESS_CK_CUDA(cudaMalloc(&s->d_omid8192,  8192U  * sizeof(float)));
+    if (!s->d_tmp8192_q8)SESS_CK_CUDA(cudaMalloc(&s->d_tmp8192_q8,8192U));
+    s->mha4_vram_pinned_layers = pinned_vram;
+    s->mha4_active = 1;
+    s->p8_mha64_active = 1;
+    return 0;
+}
+
+/* Wave DS-S2/S3/S4: Pre-allocate persistent chunk/lockstep scratch (0 hot cudaMalloc!)
+ * and 2-Way Spare-VRAM Hot Exact MXFP4 Expert Cache inside remaining VRAM <= 6.5 GiB! */
+static int jolt_dsv41_init_chunk_and_vram_mxfp4(Dsv41GpuSession *s, int max_vram_slots) {
+    if (!s) return 0;
+    const size_t H = DSV41_HIDDEN;
+    const size_t TMAX = 8U;
+    if (!s->chk_bufs_ready) {
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_s0,      TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_s1,      TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_s2,      TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_s3,      TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_pre4,    TMAX * 4U * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_h,       TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_xnorm,   TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_delta,   TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_ffn,     TMAX * H * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_qc_norm, TMAX * 1280U * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_q32k,    TMAX * 32768U * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_attn32k, TMAX * 32768U * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_omid8k,  TMAX * 8192U * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_comb,    TMAX * 16U * sizeof(float)));
+        SESS_CK_CUDA(cudaMalloc(&s->d_chk_post,    TMAX * 4U * sizeof(float)));
+        SESS_CK_CUDA(cudaHostAlloc(&s->h_chk_xnorm_pin,  TMAX * H * sizeof(float), cudaHostAllocDefault));
+        SESS_CK_CUDA(cudaHostAlloc(&s->h_chk_routed_pin, TMAX * H * sizeof(float), cudaHostAllocDefault));
+        s->h_chk_exp_tmp = (float *)malloc(2U * TMAX * H * sizeof(float));
+        if (!s->h_chk_exp_tmp) return -1;
+
+        /* N4+N2 Split-Prefix Per-Branch KV: Branch 0 reuses d_win_kv, siblings [1..3] = 15 MiB + 8 MiB suffix! */
+        s->br_max_suf_ctx = 512;
+        s->d_br_win_kv[0]     = s->d_win_kv;
+        s->d_br_comp_kv_st[0] = s->d_comp_kv_state;
+        s->d_br_comp_sc_st[0] = s->d_comp_sc_state;
+        for (int b = 1; b < 4; b++) {
+            SESS_CK_CUDA(cudaMalloc(&s->d_br_win_kv[b],     40ULL * 128ULL * 512ULL * sizeof(__half)));
+            SESS_CK_CUDA(cudaMalloc(&s->d_br_comp_kv_st[b], 3ULL * 2ULL * 512ULL * sizeof(float)));
+            SESS_CK_CUDA(cudaMalloc(&s->d_br_comp_sc_st[b], 3ULL * 2ULL * 512ULL * sizeof(float)));
+        }
+        for (int b = 0; b < 4; b++) {
+            SESS_CK_CUDA(cudaMalloc(&s->d_br_comp_suf[b], 4ULL * (size_t)s->br_max_suf_ctx * 512ULL * sizeof(__half)));
+        }
+        s->chk_bufs_ready = 1;
+    }
+
+    if (s->mxfp4_idx_active && max_vram_slots != 0 && !s->d_mxfp4_vram_slab) {
+        size_t vf = 0, vt = 0;
+        if (cudaMemGetInfo(&vf, &vt) == cudaSuccess) {
+            const size_t E_BYTES = 18800640U;
+            const size_t kSafetyReserve = 512ULL * 1024ULL * 1024ULL;
+            const size_t kHardVramCap   = 6560ULL * 1024ULL * 1024ULL; /* leaves headroom <= 6.70 GiB total! */
+            size_t used = (vt > vf) ? (vt - vf) : 0ULL;
+            size_t avail_by_free = (vf > kSafetyReserve) ? (vf - kSafetyReserve) : 0ULL;
+            size_t avail_by_cap  = (kHardVramCap > used) ? (kHardVramCap - used) : 0ULL;
+            size_t avail = (avail_by_free < avail_by_cap) ? avail_by_free : avail_by_cap;
+            uint32_t cap = (uint32_t)(avail / E_BYTES);
+            if (max_vram_slots > 0 && cap > (uint32_t)max_vram_slots) cap = (uint32_t)max_vram_slots;
+            if (cap > 48U) cap = 48U;
+            if (cap >= 2U) {
+                if (cudaMalloc(&s->d_mxfp4_vram_slab, (size_t)cap * E_BYTES) == cudaSuccess) {
+                    s->mxfp4_vram_keys = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));
+                    s->mxfp4_vram_lru  = (uint8_t *)calloc((size_t)cap, sizeof(uint8_t));
+                    s->mxfp4_vram_map  = (int32_t *)malloc((size_t)s->mxfp4_n_layers * (size_t)s->mxfp4_n_experts * sizeof(int32_t));
+                    if (s->mxfp4_vram_keys && s->mxfp4_vram_lru && s->mxfp4_vram_map) {
+                        for (size_t i = 0; i < (size_t)s->mxfp4_n_layers * (size_t)s->mxfp4_n_experts; i++) s->mxfp4_vram_map[i] = -1;
+                        s->mxfp4_vram_hand = 0U;
+                        s->mxfp4_vram_cap  = cap;
+                    } else {
+                        cudaFree(s->d_mxfp4_vram_slab); s->d_mxfp4_vram_slab = NULL;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Wave DS-S2/S4: Unified Chunked Causal Prefill (T<=8) + Lockstep Batched IPR Decode (B<=4)
+ * + Lossless MTP-3 Batched Verification (T<=4)!
+ *   - Reads 2.46 GiB Q4 MHA64 weights ONCE across all T tokens (4x-8x fewer VRAM reads!)
+ *   - Deduplicates routed exact MXFP4 experts across all T tokens -> GPU Hot Cache + 5-core AVX2 batch! */
+static int sess_v5_forward_multi(Dsv41GpuSession *s,
+                                 int T,
+                                 const uint32_t *tok_ids,
+                                 const int *pos_arr,
+                                 const int *br_ids,
+                                 int use_split_prefix,
+                                 int pref_len_tokens,
+                                 const Dsv41SampleParams *sp_arr,
+                                 uint32_t recent_arr[8][64],
+                                 const int *n_rec_arr,
+                                 const int *want_sample_arr,
+                                 LmSampleOut16 *out_samples_opt,
+                                 float *out_last_hidden_opt) {
+    if (!s || !s->v5_active || !s->mha4_active || !s->mxfp4_idx_active || !s->chk_bufs_ready) return -1;
+    if (T < 1 || T > 8) return -2;
+
+    const uint32_t H  = s->hdr.v5.hidden_dim;
+    const uint32_t I  = s->hdr.v5.inter_dim;
+    const uint32_t KV = s->hdr.v5.kv_dim;
+    const uint32_t QL = s->hdr.v5.q_lora_dim;
+    const size_t W_BYTES = 5898240U;
+    const size_t S_BYTES = 368640U;
+    const size_t E_BYTES = 3U * (W_BYTES + S_BYTES);
+
+    /* 1. Pack T real embeddings -> d_chk_s{0..3} & initialize mHC pre_mix4[t] = [1,0,0,0] */
+    for (int t = 0; t < T; t++) {
+        uint32_t rid = (tok_ids[t] < s->hdr.v5.embed_rows_packed) ? tok_ids[t] : (tok_ids[t] % s->hdr.v5.embed_rows_packed);
+        const uint16_t *erow = s->h_v5_embed_f16 + (size_t)rid * (size_t)H;
+        float *dst_h = s->h_chk_xnorm_pin + (size_t)t * (size_t)H;
+        for (uint32_t d = 0; d < H; d++) dst_h[d] = sess_f16_to_f32(erow[d]);
+    }
+    SESS_CK_CUDA(cudaMemcpyAsync(s->d_chk_s0, s->h_chk_xnorm_pin, (size_t)T * (size_t)H * sizeof(float), cudaMemcpyHostToDevice, s->stream));
+    SESS_CK_CUDA(cudaMemcpyAsync(s->d_chk_s1, s->d_chk_s0,        (size_t)T * (size_t)H * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+    SESS_CK_CUDA(cudaMemcpyAsync(s->d_chk_s2, s->d_chk_s0,        (size_t)T * (size_t)H * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+    SESS_CK_CUDA(cudaMemcpyAsync(s->d_chk_s3, s->d_chk_s0,        (size_t)T * (size_t)H * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+    for (int t = 0; t < T; t++) {
+        k_sess_mhc_init_pre_mix<<<1, 32, 0, s->stream>>>(s->d_chk_pre4 + (size_t)t * 4U);
+    }
+
+    uint32_t tok_top_ids[8][6];
+    float    tok_top_w[8][6];
+
+    /* 2. Execute ALL 40 layers with shared batched Q4 MHA64 + deduplicated exact MXFP4 experts! */
+    for (uint32_t L = 0; L < s->v5_n_layers; L++) {
+        const uint8_t *dl = s->d_v5_layers[L];
+        const Dsv41Wp2V5LayerHeader *lh = &s->v5_layer_hdrs[L];
+        const int use_yarn_L = (L >= 2U) ? 1 : 0;
+        const float rope_theta_L = use_yarn_L ? 160000.0f : 10000.0f;
+        const int csrc = (L < 2U) ? -1 : (L < 8U) ? 0 : (L < 14U) ? 1 : (L < 20U) ? 2 : 3;
+        const int crat = (L < 2U) ? 0  : (L < 20U) ? 2 : 1;
+        const int pref_clen = (use_split_prefix && crat > 0) ? (pref_len_tokens / crat) : -1;
+
+        /* 2a. Per-token mHC Attn Mix + RMSNorm + causal KV write + Compressor + wq_a -> d_chk_qc_norm[t] */
+        for (int t = 0; t < T; t++) {
+            float *ts0 = s->d_chk_s0 + (size_t)t * (size_t)H;
+            float *ts1 = s->d_chk_s1 + (size_t)t * (size_t)H;
+            float *ts2 = s->d_chk_s2 + (size_t)t * (size_t)H;
+            float *ts3 = s->d_chk_s3 + (size_t)t * (size_t)H;
+            float *th  = s->d_chk_h  + (size_t)t * (size_t)H;
+            float *txn = s->d_chk_xnorm + (size_t)t * (size_t)H;
+            int    pos = pos_arr[t];
+            int    br  = br_ids[t];
+
+            k_sess_mhc_mixes_exact<<<1, 256, 0, s->stream>>>(
+                ts0, ts1, ts2, ts3,
+                s->mhc_fn_loaded ? s->d_mhc_attn_fn_q8[L] : NULL,
+                s->mhc_fn_loaded ? s->d_mhc_attn_fn_sc[L] : NULL,
+                reinterpret_cast<const float *>(dl + lh->off_hc_attn_scale),
+                reinterpret_cast<const float *>(dl + lh->off_hc_attn_base),
+                s->d_chk_pre4 + (size_t)t * 4U, th,
+                s->d_chk_comb + (size_t)t * 16U, s->d_chk_post + (size_t)t * 4U, (int)H);
+            k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                th, reinterpret_cast<const float *>(dl + lh->off_attn_norm), txn, (int)H, 1e-20f);
+            k_sess_quantize_h_q8<<<1, 256, 0, s->stream>>>(txn, s->d_h_q8, s->d_h_scale, (int)H);
+
+            /* KV write (strictly causal at pos) */
+            k_sess_q8_matvec_dp4a<<<(KV + 7) / 8, 256, 0, s->stream>>>(
+                reinterpret_cast<const int8_t *>(dl + lh->off_wkv_q8),
+                reinterpret_cast<const float  *>(dl + lh->off_wkv_sc),
+                s->d_h_q8, s->d_h_scale, (int)KV, (int)H, s->d_kv_vec);
+            k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                s->d_kv_vec, reinterpret_cast<const float *>(dl + lh->off_kv_norm), s->d_kv_normed, (int)KV, 1e-20f);
+            k_sess_interleaved_rope_64_yarn<<<1, 32, 0, s->stream>>>(s->d_kv_normed, pos, rope_theta_L, use_yarn_L, 1.0f);
+            k_sess_win_kv_write_f16<<<2, 256, 0, s->stream>>>(s->d_br_win_kv[br], (int)L, pos, s->d_kv_normed);
+
+            if (s->csa2_sidecar_loaded && (L == 2U || L == 8U || L == 14U || L == 20U)) {
+                int src_id = (L == 2U) ? 0 : (L == 8U) ? 1 : (L == 14U) ? 2 : 3;
+                k_sess_q8_matvec_dp4a<<<(512 + 7) / 8, 256, 0, s->stream>>>(
+                    s->d_csa2_wkv_q8[src_id], s->d_csa2_wkv_sc[src_id],
+                    s->d_h_q8, s->d_h_scale, 512, (int)H, s->d_comp_tmp_kv);
+                if (src_id < 3) {
+                    k_sess_q8_matvec_dp4a<<<(512 + 7) / 8, 256, 0, s->stream>>>(
+                        s->d_csa2_wgate_q8[src_id], s->d_csa2_wgate_sc[src_id],
+                        s->d_h_q8, s->d_h_scale, 512, (int)H, s->d_comp_tmp_sc);
+                    k_sess_comp_state_write<<<2, 256, 0, s->stream>>>(
+                        s->d_br_comp_kv_st[br], s->d_br_comp_sc_st[br], src_id, pos & 1,
+                        s->d_comp_tmp_kv, s->d_comp_tmp_sc);
+                    if ((pos & 1) == 1) {
+                        int cpos = pos >> 1;
+                        k_sess_comp_pool2_f32<<<2, 256, 0, s->stream>>>(
+                            s->d_br_comp_kv_st[br], s->d_br_comp_sc_st[br], src_id, s->d_comp_tmp_lat);
+                        k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                            s->d_comp_tmp_lat, s->d_csa2_norm[src_id], s->d_comp_tmp_kv, 512, 1e-20f);
+                        k_sess_interleaved_rope_64_yarn<<<1, 32, 0, s->stream>>>(
+                            s->d_comp_tmp_kv, pos - 1, 160000.0f, 1, 1.0f);
+                        if (use_split_prefix && pref_clen >= 0 && cpos >= pref_clen) {
+                            k_sess_comp_kv_write_f16<<<2, 256, 0, s->stream>>>(
+                                s->d_br_comp_suf[br], s->br_max_suf_ctx, src_id, cpos - pref_clen, s->d_comp_tmp_kv);
+                        } else {
+                            k_sess_comp_kv_write_f16<<<2, 256, 0, s->stream>>>(
+                                s->d_comp_kv, s->csa2_max_comp_ctx, src_id, cpos, s->d_comp_tmp_kv);
+                        }
+                    }
+                } else {
+                    k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                        s->d_comp_tmp_kv, s->d_csa2_norm[3], s->d_comp_tmp_lat, 512, 1e-20f);
+                    k_sess_interleaved_rope_64_yarn<<<1, 32, 0, s->stream>>>(
+                        s->d_comp_tmp_lat, pos, 160000.0f, 1, 1.0f);
+                    if (use_split_prefix && pref_clen >= 0 && pos >= pref_clen) {
+                        k_sess_comp_kv_write_f16<<<2, 256, 0, s->stream>>>(
+                            s->d_br_comp_suf[br], s->br_max_suf_ctx, 3, pos - pref_clen, s->d_comp_tmp_lat);
+                    } else {
+                        k_sess_comp_kv_write_f16<<<2, 256, 0, s->stream>>>(
+                            s->d_comp_kv, s->csa2_max_comp_ctx, 3, pos, s->d_comp_tmp_lat);
+                    }
+                }
+            }
+
+            /* wq_a -> q_norm -> d_chk_qc_norm[t] */
+            k_sess_q8_matvec_dp4a<<<(QL + 7) / 8, 256, 0, s->stream>>>(
+                reinterpret_cast<const int8_t *>(dl + lh->off_wqa_q8),
+                reinterpret_cast<const float  *>(dl + lh->off_wqa_sc),
+                s->d_h_q8, s->d_h_scale, (int)QL, (int)H, s->d_qc);
+            k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                s->d_qc, reinterpret_cast<const float *>(dl + lh->off_q_norm),
+                s->d_chk_qc_norm + (size_t)t * (size_t)QL, (int)QL, 1e-20f);
+        }
+
+        /* 2b. ONE Batched Block-32 Q4 wq_b launch across ALL T tokens (reads Q4 weights ONCE!) */
+        const Dsv41Mha64Q4Header *qh = &s->mha4_hdrs[L];
+        const uint8_t *dq_cur = s->d_mha4_vram[L];
+        if (!dq_cur) {
+            SESS_CK_CUDA(cudaMemcpyAsync(s->d_mha4_stage[0], s->h_mha4_host[L],
+                                         (size_t)qh->total_bytes, cudaMemcpyHostToDevice, s->stream));
+            dq_cur = s->d_mha4_stage[0];
+        }
+        launch_q4_b32_matvec_batch(
+            dq_cur + qh->off_wqb_q4, reinterpret_cast<const uint16_t *>(dq_cur + qh->off_wqb_sc),
+            s->d_chk_qc_norm, 32768, (int)QL, T, s->d_chk_q32k, s->stream);
+
+        /* 2c. Causal 64-Head RoPE -> Split-Prefix FlashMLA -> Inverse RoPE per token */
+        for (int t = 0; t < T; t++) {
+            int pos = pos_arr[t];
+            int br  = br_ids[t];
+            float *qt  = s->d_chk_q32k    + (size_t)t * 32768U;
+            float *oat = s->d_chk_attn32k + (size_t)t * 32768U;
+            int clen = (crat > 0 && s->csa2_sidecar_loaded) ? ((pos + 1) / crat) : 0;
+            k_sess_interleaved_rope_64head_dir<<<64, 32, 0, s->stream>>>(qt, pos, rope_theta_L, use_yarn_L, 1.0f);
+            k_sess_csa2_flashmla_64head_split<<<64, 128, 0, s->stream>>>(
+                s->d_br_win_kv[br], s->d_comp_kv, s->csa2_max_comp_ctx,
+                use_split_prefix ? s->d_br_comp_suf[br] : NULL, s->br_max_suf_ctx, pref_clen,
+                NULL, qt, reinterpret_cast<const float *>(dl + lh->off_attn_sink),
+                (int)L, csrc, clen, pos, oat);
+            k_sess_interleaved_rope_64head_dir<<<64, 32, 0, s->stream>>>(oat, pos, rope_theta_L, use_yarn_L, -1.0f);
+        }
+
+        /* 2d. ONE Batched Vectorized Q4 wo_a + ONE Batched Q4 wo_b launch across ALL T tokens! */
+        launch_q4_b32_woa_grouped8_batch(
+            dq_cur + qh->off_woa_q4, reinterpret_cast<const uint16_t *>(dq_cur + qh->off_woa_sc),
+            s->d_chk_attn32k, T, s->d_chk_omid8k, s->stream);
+        launch_q4_b32_matvec_batch(
+            dq_cur + qh->off_wob_q4, reinterpret_cast<const uint16_t *>(dq_cur + qh->off_wob_sc),
+            s->d_chk_omid8k, (int)H, 8192, T, s->d_chk_delta, s->stream);
+
+        /* 2e. mHC Attn Post-Mix + mHC FFN Mix + RMSNorm + Router + Shared Expert for all T tokens */
+        for (int t = 0; t < T; t++) {
+            float *ts0 = s->d_chk_s0 + (size_t)t * (size_t)H;
+            float *ts1 = s->d_chk_s1 + (size_t)t * (size_t)H;
+            float *ts2 = s->d_chk_s2 + (size_t)t * (size_t)H;
+            float *ts3 = s->d_chk_s3 + (size_t)t * (size_t)H;
+            float *th  = s->d_chk_h  + (size_t)t * (size_t)H;
+            float *txn = s->d_chk_xnorm + (size_t)t * (size_t)H;
+            float *tff = s->d_chk_ffn   + (size_t)t * (size_t)H;
+
+            k_sess_sinkhorn_mix_4stream_exact<<<20, 256, 0, s->stream>>>(
+                ts0, ts1, ts2, ts3, s->d_chk_delta + (size_t)t * (size_t)H,
+                s->d_chk_comb + (size_t)t * 16U, s->d_chk_post + (size_t)t * 4U, (int)H);
+            k_sess_mhc_mixes_exact<<<1, 256, 0, s->stream>>>(
+                ts0, ts1, ts2, ts3,
+                s->mhc_fn_loaded ? s->d_mhc_ffn_fn_q8[L] : NULL,
+                s->mhc_fn_loaded ? s->d_mhc_ffn_fn_sc[L] : NULL,
+                reinterpret_cast<const float *>(dl + lh->off_hc_ffn_scale),
+                reinterpret_cast<const float *>(dl + lh->off_hc_ffn_base),
+                s->d_chk_pre4 + (size_t)t * 4U, th,
+                s->d_chk_comb + (size_t)t * 16U, s->d_chk_post + (size_t)t * 4U, (int)H);
+            k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(
+                th, reinterpret_cast<const float *>(dl + lh->off_ffn_norm), txn, (int)H, 1e-20f);
+
+            k_sess_router_fp16_gemv<<<(lh->num_experts + 7) / 8, 256, 0, s->stream>>>(
+                reinterpret_cast<const __half *>(dl + lh->off_gate_w_f16), txn, (int)lh->num_experts, (int)H, s->d_rlogits);
+            k_sess_route_top6_sqrtsoftplus<<<1, 1, 0, s->stream>>>(
+                s->d_rlogits, reinterpret_cast<const float *>(dl + lh->off_gate_bias), s->d_idx6, s->d_w6, 1.5f);
+            SESS_CK_CUDA(cudaMemcpyAsync(tok_top_ids[t], s->d_idx6, 6U * sizeof(uint32_t), cudaMemcpyDeviceToHost, s->stream));
+            SESS_CK_CUDA(cudaMemcpyAsync(tok_top_w[t],   s->d_w6,   6U * sizeof(float),    cudaMemcpyDeviceToHost, s->stream));
+
+            /* Shared expert via GPU __dp4a() */
+            k_sess_quantize_h_q8<<<1, 256, 0, s->stream>>>(txn, s->d_h_q8, s->d_h_scale, (int)H);
+            k_sess_q8_matvec_dp4a<<<(I + 7) / 8, 256, 0, s->stream>>>(
+                reinterpret_cast<const int8_t *>(dl + lh->off_sh_w1_q8),
+                reinterpret_cast<const float  *>(dl + lh->off_sh_w1_sc),
+                s->d_h_q8, s->d_h_scale, (int)I, (int)H, s->d_sh_g1);
+            k_sess_q8_matvec_dp4a<<<(I + 7) / 8, 256, 0, s->stream>>>(
+                reinterpret_cast<const int8_t *>(dl + lh->off_sh_w3_q8),
+                reinterpret_cast<const float  *>(dl + lh->off_sh_w3_sc),
+                s->d_h_q8, s->d_h_scale, (int)I, (int)H, s->d_sh_g3);
+            k_sess_clamped_swiglu_f32<<<(I + 255) / 256, 256, 0, s->stream>>>(s->d_sh_g1, s->d_sh_g3, s->d_sh_mid, (int)I);
+            k_sess_quantize_h_q8<<<1, 256, 0, s->stream>>>(s->d_sh_mid, s->d_h_q8, s->d_h_scale, (int)I);
+            k_sess_q8_matvec_dp4a<<<(H + 7) / 8, 256, 0, s->stream>>>(
+                reinterpret_cast<const int8_t *>(dl + lh->off_sh_w2_q8),
+                reinterpret_cast<const float  *>(dl + lh->off_sh_w2_sc),
+                s->d_h_q8, s->d_h_scale, (int)H, (int)I, tff);
+        }
+        if (s->cpu_cold_mxfp4) {
+            SESS_CK_CUDA(cudaMemcpyAsync(s->h_chk_xnorm_pin, s->d_chk_xnorm,
+                                         (size_t)T * (size_t)H * sizeof(float), cudaMemcpyDeviceToHost, s->stream));
+        }
+        SESS_CK_CUDA(cudaStreamSynchronize(s->stream));
+
+        /* 2f. Deduplicate ALL T*6 routed experts -> GPU VRAM Hot Cache + 5-Core AVX2 Batched Execution! */
+        uint32_t uniq_eid[48];
+        uint8_t  uniq_cnt[48];
+        uint8_t  uniq_tok[48][8];
+        float    uniq_w[48][8];
+        int n_uniq = 0;
+        for (int t = 0; t < T; t++) {
+            for (int k = 0; k < 6; k++) {
+                uint32_t eid = tok_top_ids[t][k];
+                if (eid >= s->mxfp4_n_experts) continue;
+                s->dedup_exp_raw++;
+                int found = -1;
+                for (int u = 0; u < n_uniq; u++) {
+                    if (uniq_eid[u] == eid) { found = u; break; }
+                }
+                if (found < 0 && n_uniq < 48) {
+                    found = n_uniq++;
+                    uniq_eid[found] = eid;
+                    uniq_cnt[found] = 0U;
+                }
+                if (found >= 0 && uniq_cnt[found] < 8U) {
+                    int idx = uniq_cnt[found]++;
+                    uniq_tok[found][idx] = (uint8_t)t;
+                    uniq_w[found][idx]   = tok_top_w[t][k];
+                }
+            }
+        }
+        s->dedup_exp_uniq += (uint64_t)n_uniq;
+
+        int any_cpu_out = 0;
+        if (s->cpu_cold_mxfp4) memset(s->h_chk_routed_pin, 0, (size_t)T * (size_t)H * sizeof(float));
+        const uint8_t *promo_h = NULL;
+        uint32_t promo_key = 0U, promo_vslot = 0xFFFFFFFFU, promo_gidx = 0U;
+
+        /* Group all cold unique experts into ONE 1-barrier work-stealing AVX2 call! */
+        Dsv41DedupExpTask cpu_tasks[48];
+        int               n_cpu_tasks = 0;
+
+        for (int u = 0; u < n_uniq; u++) {
+            uint32_t eid  = uniq_eid[u];
+            uint32_t gidx = L * s->mxfp4_n_experts + eid;
+            uint32_t key  = ((L + 1U) << 16) | (eid & 0xFFFFU);
+            int cnt = (int)uniq_cnt[u];
+
+            /* Tier 0: Zero-Conflict O(1) Direct-Indexed Spare-VRAM Hot Exact MXFP4 Cache */
+            if (s->mxfp4_vram_cap > 0U && s->d_mxfp4_vram_slab && s->mxfp4_vram_map) {
+                int32_t vhit = s->mxfp4_vram_map[gidx];
+                if (vhit >= 0) {
+                    s->mxfp4_vram_lru[vhit] = 1U;
+                    s->mxfp4_vram_hits += (uint64_t)cnt;
+                    const uint8_t *d_w1 = s->d_mxfp4_vram_slab + (size_t)vhit * E_BYTES;
+                    const uint8_t *d_s1 = d_w1 + W_BYTES;
+                    const uint8_t *d_w3 = d_s1 + S_BYTES;
+                    const uint8_t *d_s3 = d_w3 + W_BYTES;
+                    const uint8_t *d_w2 = d_s3 + S_BYTES;
+                    const uint8_t *d_s2 = d_w2 + W_BYTES;
+                    for (int m = 0; m < cnt; m++) {
+                        int tk = uniq_tok[u][m];
+                        k_sess_mxfp4_expert_gate_up_swiglu<<<(I + 7) / 8, 256, 0, s->stream>>>(
+                            d_w1, d_s1, d_w3, d_s3, s->d_chk_xnorm + (size_t)tk * (size_t)H, (int)I, (int)H, s->d_sh_mid);
+                        k_sess_mxfp4_expert_down_accum<<<(H + 7) / 8, 256, 0, s->stream>>>(
+                            d_w2, d_s2, s->d_sh_mid, (int)H, (int)I, uniq_w[u][m], s->d_chk_ffn + (size_t)tk * (size_t)H);
+                    }
+                    continue;
+                }
+            }
+
+            /* Tier 1: Zero-Conflict O(1) Fully-Associative CLOCK Host RAM Cache */
+            int32_t rslot = s->mxfp4_ram_map[gidx];
+            if (rslot >= 0) {
+                s->mxfp4_ram_lru[rslot] = 1U;
+                s->mxfp4_ram_hits++;
+            } else {
+                s->mxfp4_ram_misses++;
+                uint32_t hand = s->mxfp4_ram_hand;
+                uint32_t rcap = s->mxfp4_ram_cap;
+                while (s->mxfp4_ram_lru[hand] != 0U) {
+                    s->mxfp4_ram_lru[hand] = 0U;
+                    hand++;
+                    if (hand >= rcap) hand = 0U;
+                }
+                rslot = (int32_t)hand;
+                s->mxfp4_ram_hand = (hand + 1U >= rcap) ? 0U : (hand + 1U);
+                uint32_t old_k = s->mxfp4_ram_keys[rslot];
+                if (old_k != 0U) {
+                    uint32_t ol = (old_k >> 16) - 1U;
+                    uint32_t oe = old_k & 0xFFFFU;
+                    if (ol < s->mxfp4_n_layers && oe < s->mxfp4_n_experts) {
+                        s->mxfp4_ram_map[ol * s->mxfp4_n_experts + oe] = -1;
+                    }
+                }
+                uint8_t *dst = s->mxfp4_ram_slab + (size_t)rslot * E_BYTES;
+                const uint8_t *rec = s->mxfp4_recs + (size_t)gidx * 56U;
+                uint32_t sh_id = 0U;
+                uint64_t offs[6];
+                memcpy(&sh_id, rec, 4);
+                memcpy(offs, rec + 8, 48);
+                int sfd = (sh_id < s->mxfp4_n_shards) ? s->mxfp4_shard_fds[sh_id] : -1;
+                if (sfd < 0) continue;
+                size_t lens[6] = { W_BYTES, S_BYTES, W_BYTES, S_BYTES, W_BYTES, S_BYTES };
+                size_t cur_off = 0U;
+                int ok_rd = 1;
+                for (int p_i = 0; p_i < 6; p_i++) {
+                    if (sess_pread_all(sfd, dst + cur_off, lens[p_i], offs[p_i]) != 0) { ok_rd = 0; break; }
+                    cur_off += lens[p_i];
+                }
+                if (!ok_rd) continue;
+                s->mxfp4_ram_keys[rslot] = key;
+                s->mxfp4_ram_lru[rslot]  = 1U;
+                s->mxfp4_ram_map[gidx]   = rslot;
+                if (s->mxfp4_ram_hitcnt) s->mxfp4_ram_hitcnt[rslot] = 0U;
+            }
+            if (s->mxfp4_ram_hitcnt) {
+                uint32_t nh = (uint32_t)s->mxfp4_ram_hitcnt[rslot] + (uint32_t)cnt;
+                s->mxfp4_ram_hitcnt[rslot] = (nh > 255U) ? 255U : (uint8_t)nh;
+            }
+            const uint8_t *h_exp = s->mxfp4_ram_slab + (size_t)rslot * E_BYTES;
+            if (s->mxfp4_vram_cap > 0U && !promo_h && s->mxfp4_ram_hitcnt && s->mxfp4_ram_hitcnt[rslot] >= 3U) {
+                uint32_t vh = s->mxfp4_vram_hand;
+                uint32_t vc = s->mxfp4_vram_cap;
+                for (uint32_t tries = 0; tries < vc * 2U; tries++) {
+                    if (s->mxfp4_vram_lru[vh] == 0U) {
+                        uint32_t old_k = s->mxfp4_vram_keys[vh];
+                        int active_now = 0;
+                        for (int uu = 0; uu < n_uniq; uu++) {
+                            if ((((L + 1U) << 16) | (uniq_eid[uu] & 0xFFFFU)) == old_k) { active_now = 1; break; }
+                        }
+                        if (!active_now) {
+                            promo_h = h_exp;
+                            promo_key = key;
+                            promo_vslot = vh;
+                            promo_gidx = gidx;
+                            s->mxfp4_vram_hand = (vh + 1U >= vc) ? 0U : (vh + 1U);
+                            break;
+                        }
+                    } else {
+                        s->mxfp4_vram_lru[vh] = 0U;
+                    }
+                    vh = (vh + 1U >= vc) ? 0U : (vh + 1U);
+                }
+            }
+
+            if (s->cpu_cold_mxfp4) {
+                any_cpu_out = 1;
+                if (n_cpu_tasks < 48) {
+                    Dsv41DedupExpTask *ct = &cpu_tasks[n_cpu_tasks++];
+                    ct->exp_ptr = h_exp;
+                    ct->cnt     = (uint8_t)cnt;
+                    for (int m = 0; m < cnt; m++) {
+                        ct->tok_idx[m] = uniq_tok[u][m];
+                        ct->route_w[m] = uniq_w[u][m];
+                    }
+                }
+            } else {
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_mxfp4_exact_buf, h_exp, E_BYTES, cudaMemcpyHostToDevice, s->stream));
+                const uint8_t *d_w1 = s->d_mxfp4_exact_buf;
+                const uint8_t *d_s1 = d_w1 + W_BYTES;
+                const uint8_t *d_w3 = d_s1 + S_BYTES;
+                const uint8_t *d_s3 = d_w3 + W_BYTES;
+                const uint8_t *d_w2 = d_s3 + S_BYTES;
+                const uint8_t *d_s2 = d_w2 + W_BYTES;
+                for (int m = 0; m < cnt; m++) {
+                    int tk = uniq_tok[u][m];
+                    k_sess_mxfp4_expert_gate_up_swiglu<<<(I + 7) / 8, 256, 0, s->stream>>>(
+                        d_w1, d_s1, d_w3, d_s3, s->d_chk_xnorm + (size_t)tk * (size_t)H, (int)I, (int)H, s->d_sh_mid);
+                    k_sess_mxfp4_expert_down_accum<<<(H + 7) / 8, 256, 0, s->stream>>>(
+                        d_w2, d_s2, s->d_sh_mid, (int)H, (int)I, uniq_w[u][m], s->d_chk_ffn + (size_t)tk * (size_t)H);
+                }
+            }
+        }
+
+        if (s->cpu_cold_mxfp4 && any_cpu_out && n_cpu_tasks > 0) {
+            dsv41_cpu_mxfp4_eval_dedup_layer(cpu_tasks, n_cpu_tasks,
+                                             s->h_chk_xnorm_pin, T, (int)H, (int)I,
+                                             s->h_chk_routed_pin);
+            SESS_CK_CUDA(cudaMemcpyAsync(s->d_chk_delta, s->h_chk_routed_pin,
+                                         (size_t)T * (size_t)H * sizeof(float), cudaMemcpyHostToDevice, s->stream));
+            k_sess_add_scaled_f32<<<((int)((size_t)T * (size_t)H) + 255) / 256, 256, 0, s->stream>>>(
+                s->d_chk_ffn, s->d_chk_delta, 1.0f, (int)((size_t)T * (size_t)H));
+        }
+
+        if (promo_h && promo_vslot != 0xFFFFFFFFU && s->d_mxfp4_vram_slab && s->mxfp4_vram_map) {
+            uint32_t old_k = s->mxfp4_vram_keys[promo_vslot];
+            if (old_k != 0U) {
+                uint32_t ol = (old_k >> 16) - 1U;
+                uint32_t oe = old_k & 0xFFFFU;
+                if (ol < s->mxfp4_n_layers && oe < s->mxfp4_n_experts) {
+                    s->mxfp4_vram_map[ol * s->mxfp4_n_experts + oe] = -1;
+                }
+            }
+            SESS_CK_CUDA(cudaMemcpyAsync(s->d_mxfp4_vram_slab + (size_t)promo_vslot * E_BYTES,
+                                         promo_h, E_BYTES, cudaMemcpyHostToDevice, s->stream));
+            s->mxfp4_vram_keys[promo_vslot] = promo_key;
+            s->mxfp4_vram_lru[promo_vslot]  = 1U;
+            s->mxfp4_vram_map[promo_gidx]   = (int32_t)promo_vslot;
+            s->mxfp4_vram_promotes++;
+        }
+
+        /* 2g. mHC FFN Post-Mix for all T tokens */
+        for (int t = 0; t < T; t++) {
+            k_sess_sinkhorn_mix_4stream_exact<<<20, 256, 0, s->stream>>>(
+                s->d_chk_s0 + (size_t)t * (size_t)H, s->d_chk_s1 + (size_t)t * (size_t)H,
+                s->d_chk_s2 + (size_t)t * (size_t)H, s->d_chk_s3 + (size_t)t * (size_t)H,
+                s->d_chk_ffn + (size_t)t * (size_t)H,
+                s->d_chk_comb + (size_t)t * 16U, s->d_chk_post + (size_t)t * 4U, (int)H);
+        }
+    }
+
+    /* 3. Final RMSNorm + GPU lm_head sample for every token where want_sample_arr[t] == 1 */
+    for (int t = 0; t < T; t++) {
+        int need_h = (out_last_hidden_opt != NULL && t == T - 1);
+        int need_s = (out_samples_opt != NULL && want_sample_arr != NULL && want_sample_arr[t] != 0);
+        if (!need_h && !need_s) continue;
+        k_sess_mhc_final_collapse<<<20, 256, 0, s->stream>>>(
+            s->d_chk_s0 + (size_t)t * (size_t)H, s->d_chk_s1 + (size_t)t * (size_t)H,
+            s->d_chk_s2 + (size_t)t * (size_t)H, s->d_chk_s3 + (size_t)t * (size_t)H,
+            s->d_chk_pre4 + (size_t)t * 4U, s->d_h, (int)H);
+        k_sess_rmsnorm_f32<<<1, 256, 0, s->stream>>>(s->d_h, s->d_v5_final_norm, s->d_xnorm, (int)H, 1e-20f);
+        if (need_h) {
+            SESS_CK_CUDA(cudaMemcpyAsync(out_last_hidden_opt, s->d_xnorm, (size_t)H * sizeof(float),
+                                         cudaMemcpyDeviceToHost, s->stream));
+        }
+        if (need_s) {
+            k_sess_quantize_h_q8<<<1, 256, 0, s->stream>>>(s->d_xnorm, s->d_h_q8, s->d_h_scale, (int)H);
+            if (sess_v5_lm_head_sample(s, H, pos_arr[t], &sp_arr[t], recent_arr[t], n_rec_arr[t], &out_samples_opt[t]) != 0) {
+                return -11;
+            }
+        }
+    }
+    return 0;
+}
+
+static int jolt_dsv41_serve_loop(Dsv41GpuSession *s, const char *sidecar_path, const char *mha64_path,
+                                 const char *mha64_q4_path, const char *mxfp4_idx_path,
+                                 const char *model_dir, int mxfp4_ram_slots, int cpu_cold_mxfp4,
+                                 int vram_mxfp4_slots, float entropy_thresh, int enable_mtp3) {
+    if (jolt_dsv41_attach_mxfp4_index(s, mxfp4_idx_path, model_dir, mxfp4_ram_slots) != 0) {
+        fprintf(stderr, "ERROR: failed to attach MXFP4 index %s\n", mxfp4_idx_path ? mxfp4_idx_path : "(none)");
+        return 43;
+    }
+    if (cpu_cold_mxfp4 && s->mxfp4_idx_active) {
+        dsv41_cpu_mxfp4_pool_init(5);
+        SESS_CK_CUDA(cudaHostAlloc(&s->h_xnorm_pin,  DSV41_HIDDEN * sizeof(float), cudaHostAllocDefault));
+        SESS_CK_CUDA(cudaHostAlloc(&s->h_routed_pin, DSV41_HIDDEN * sizeof(float), cudaHostAllocDefault));
+        s->cpu_cold_mxfp4 = 1;
+    }
+    if (jolt_dsv41_attach_csa2_sidecar(s, sidecar_path) != 0) {
+        fprintf(stderr, "ERROR: failed to attach CSA2 sidecar %s\n", sidecar_path ? sidecar_path : "(none)");
+        return 41;
+    }
+    if (mha64_q4_path && mha64_q4_path[0]) {
+        if (jolt_dsv41_attach_mha64_q4_sidecar(s, mha64_q4_path) != 0) {
+            fprintf(stderr, "ERROR: failed to attach MHA64 Q4 sidecar %s\n", mha64_q4_path);
+            return 44;
+        }
+    } else if (jolt_dsv41_attach_mha64_sidecar(s, mha64_path) != 0) {
+        fprintf(stderr, "ERROR: failed to attach MHA64 sidecar %s\n", mha64_path ? mha64_path : "(none)");
+        return 42;
+    }
+    if (s->mha4_active && s->mxfp4_idx_active && s->csa2_exact_active) {
+        if (jolt_dsv41_init_chunk_and_vram_mxfp4(s, vram_mxfp4_slots) != 0) {
+            fprintf(stderr, "ERROR: failed to init chunk/VRAM MXFP4 buffers\n");
+            return 45;
+        }
+    }
+    size_t vfree = 0, vtot = 0;
+    cudaMemGetInfo(&vfree, &vtot);
+    double vused_mib = (double)(vtot - vfree) / (1024.0 * 1024.0);
+    printf("{\"ready\":true,\"engine\":\"dsv41-jolt-csa2\",\"layers\":%u,\"vocab\":%u,"
+           "\"csa2_sidecar\":%s,\"mhc_fn\":%s,\"mha64\":%s,\"mha4_vram_layers\":%u,"
+           "\"mxfp4_exact\":%s,\"cpu_cold_mxfp4\":%s,\"mxfp4_vram_slots\":%u,"
+           "\"chunked_batch\":%s,\"entropy_thresh\":%.3f,\"mtp3\":%s,\"vram_used_mib\":%.1f}\n",
+           s->v5_n_layers, s->vocab_size,
+           s->csa2_sidecar_loaded ? "true" : "false",
+           s->mhc_fn_loaded ? "true" : "false",
+           s->p8_mha64_active ? "true" : "false",
+           s->mha4_vram_pinned_layers,
+           s->mxfp4_idx_active ? "true" : "false",
+           s->cpu_cold_mxfp4 ? "true" : "false",
+           s->mxfp4_vram_cap,
+           s->chk_bufs_ready ? "true" : "false",
+           (double)entropy_thresh,
+           (enable_mtp3 && s->p10_mtp_full_loaded) ? "true" : "false",
+           vused_mib);
+    fflush(stdout);
+
+    size_t lcap = 1048576U;
+    char *line = (char *)malloc(lcap);
+    uint32_t *pids = (uint32_t *)malloc(16384U * sizeof(uint32_t));
+    uint32_t *out_br[4];
+    int out_len[4];
+    for (int b = 0; b < 4; b++) out_br[b] = (uint32_t *)malloc(4096U * sizeof(uint32_t));
+
+    while (fgets(line, (int)lcap, stdin)) {
+        size_t ln = strlen(line);
+        while (ln > 0 && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = '\0';
+        if (ln == 0) continue;
+        if (strcmp(line, "QUIT") == 0) break;
+
+        char *req = line;
+        if (strncmp(req, "RUN ", 4) == 0) req += 4;
+        /* Format: branches|max_tokens|temp|top_p|seed|t0,t1,... */
+        char *p1 = strchr(req, '|');
+        char *p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+        char *p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+        char *p4 = p3 ? strchr(p3 + 1, '|') : NULL;
+        char *p5 = p4 ? strchr(p4 + 1, '|') : NULL;
+        if (!p1 || !p2 || !p3 || !p4 || !p5) {
+            printf("{\"ok\":false,\"error\":\"expected RUN branches|max_tokens|temp|top_p|seed|t0,t1,...\"}\n");
+            fflush(stdout);
+            continue;
+        }
+        *p1 = '\0'; *p2 = '\0'; *p3 = '\0'; *p4 = '\0'; *p5 = '\0';
+        int branches = atoi(req);
+        int max_toks = atoi(p1 + 1);
+        float temp   = (float)strtod(p2 + 1, NULL);
+        float top_p  = (float)strtod(p3 + 1, NULL);
+        uint32_t seed_base = (uint32_t)strtoul(p4 + 1, NULL, 10);
+        if (branches < 1) branches = 1;
+        if (branches > 4) branches = 4;
+        if (max_toks < 1) max_toks = 1;
+        if (max_toks > 4096) max_toks = 4096;
+
+        int n_prompt = 0;
+        char *cur = p5 + 1;
+        while (*cur && n_prompt < 16384) {
+            char *endp = NULL;
+            unsigned long v = strtoul(cur, &endp, 10);
+            if (endp == cur) break;
+            pids[n_prompt++] = (uint32_t)v;
+            cur = (*endp == ',') ? (endp + 1) : endp;
+        }
+        if (n_prompt <= 0) {
+            printf("{\"ok\":false,\"error\":\"empty prompt\"}\n");
+            fflush(stdout);
+            continue;
+        }
+
+        uint64_t w0 = sess_proc_write_bytes();
+        uint64_t vh0 = s->mxfp4_vram_hits, rh0 = s->mxfp4_ram_hits, rm0 = s->mxfp4_ram_misses;
+        uint64_t dr0 = s->dedup_exp_raw, du0 = s->dedup_exp_uniq;
+        double t_pf0 = sess_now_ms();
+        uint32_t recent[64];
+        int n_rec_base = 0;
+        int rstart = (n_prompt > 64) ? (n_prompt - 64) : 0;
+        for (int i = rstart; i < n_prompt; i++) recent[n_rec_base++] = pids[i];
+
+        Dsv41SampleParams sp0;
+        memset(&sp0, 0, sizeof(sp0));
+        sp0.temperature  = temp;
+        sp0.top_p        = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 0.95f;
+        sp0.min_p        = 0.02f;
+        sp0.rep_penalty  = (temp <= 1e-6f) ? 1.0f : 1.02f;
+        sp0.eos_token_id = 1U;
+        sp0.vocab_size   = s->vocab_size;
+        sp0.seed         = seed_base;
+        sp0.use_mtp3_spec = enable_mtp3;
+
+        LmSampleOut16 first_s;
+        memset(&first_s, 0, sizeof(first_s));
+        float h_last_pf[DSV41_HIDDEN];
+        int use_fast_multi = (s->chk_bufs_ready && s->mha4_active && s->mxfp4_idx_active && s->csa2_exact_active);
+
+        /* 1. Wave DS-S2: Chunked Batched Causal Prefill (T=8 tokens/chunk -> 3x-6x faster!) */
+        if (use_fast_multi) {
+            int p_off = 0;
+            while (p_off < n_prompt) {
+                int T = n_prompt - p_off;
+                if (T > 8) T = 8;
+                int pos_a[8], br_a[8], want_a[8], nrec_a[8];
+                Dsv41SampleParams sp_a[8];
+                uint32_t rec_a[8][64];
+                LmSampleOut16 sm_a[8];
+                for (int t = 0; t < T; t++) {
+                    pos_a[t]  = p_off + t;
+                    br_a[t]   = 0;
+                    want_a[t] = ((p_off + t) == (n_prompt - 1)) ? 1 : 0;
+                    sp_a[t]   = sp0;
+                    nrec_a[t] = n_rec_base;
+                    memcpy(rec_a[t], recent, (size_t)n_rec_base * sizeof(uint32_t));
+                }
+                int is_final_chk = ((p_off + T) == n_prompt);
+                int rc = sess_v5_forward_multi(s, T, pids + p_off, pos_a, br_a, 0, 0,
+                                               sp_a, rec_a, nrec_a, want_a,
+                                               is_final_chk ? sm_a : NULL,
+                                               (is_final_chk && enable_mtp3) ? h_last_pf : NULL);
+                if (rc != 0) {
+                    printf("{\"ok\":false,\"error\":\"chunk prefill failed at pos %d rc=%d\"}\n", p_off, rc);
+                    fflush(stdout);
+                    n_prompt = 0;
+                    break;
+                }
+                if (is_final_chk) first_s = sm_a[T - 1];
+                p_off += T;
+            }
+            if (n_prompt <= 0) continue;
+        } else {
+            for (int i = 0; i < n_prompt - 1; i++) {
+                int rc = sess_v5_execute_one_token(s, pids[i], i, &sp0, recent, n_rec_base, NULL, NULL, NULL);
+                if (rc != 0) {
+                    printf("{\"ok\":false,\"error\":\"prefill failed at pos %d rc=%d\"}\n", i, rc);
+                    fflush(stdout);
+                    n_prompt = 0;
+                    break;
+                }
+            }
+            if (n_prompt <= 0) continue;
+            int rc_last = sess_v5_execute_one_token(s, pids[n_prompt - 1], n_prompt - 1, &sp0,
+                                                    recent, n_rec_base, &first_s,
+                                                    enable_mtp3 ? h_last_pf : NULL, NULL);
+            if (rc_last != 0) {
+                printf("{\"ok\":false,\"error\":\"prefill last failed rc=%d\"}\n", rc_last);
+                fflush(stdout);
+                continue;
+            }
+        }
+        double prefill_ms = sess_now_ms() - t_pf0;
+
+        /* 2. Wave DS-S4: True Lockstep Batched B=1..4 Decode + Wave V2 Entropy Forking + Lossless MTP-3! */
+        double t_dec0 = sess_now_ms();
+        int entropy_fork_step = -1;
+        uint32_t req_mtp_prop = 0U, req_mtp_acc = 0U;
+
+        if (use_fast_multi && branches > 1) {
+            Dsv41SampleParams sp_br[4];
+            uint32_t rec_br[4][64];
+            int      nrec_br[4];
+            int      alive[4] = {0, 0, 0, 0};
+            for (int b = 0; b < branches; b++) {
+                sp_br[b] = sp0;
+                sp_br[b].seed = seed_base + (uint32_t)(b * 7919);
+                if (b > 0 && sp_br[b].temperature < 0.15f) {
+                    sp_br[b].temperature = 0.25f + 0.15f * (float)(b - 1);
+                    sp_br[b].rep_penalty = 1.02f;
+                }
+                memcpy(rec_br[b], recent, (size_t)n_rec_base * sizeof(uint32_t));
+                nrec_br[b] = n_rec_base;
+                out_len[b] = 0;
+                alive[b]   = 1;
+            }
+
+            uint32_t ent_thresh_mn = (entropy_thresh > 0.0f) ? (uint32_t)(entropy_thresh * 1000.0f) : 0U;
+            int forked = (ent_thresh_mn == 0U || first_s.pad >= ent_thresh_mn) ? 1 : 0;
+            int fork_pref_len = n_prompt;
+            if (forked) {
+                entropy_fork_step = 0;
+                for (int b = 1; b < branches; b++) {
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_br_win_kv[b], s->d_br_win_kv[0],
+                                                 40ULL * 128ULL * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_br_comp_kv_st[b], s->d_br_comp_kv_st[0],
+                                                 3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_br_comp_sc_st[b], s->d_br_comp_sc_st[0],
+                                                 3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                }
+                SESS_CK_CUDA(cudaStreamSynchronize(s->stream));
+            }
+
+            /* Seed token 0: branch 0 uses first_s; if forked immediately, re-sample branches 1..B-1 from d_xnorm! */
+            out_br[0][out_len[0]++] = first_s.token_id;
+            if (first_s.is_eos || first_s.token_id == 1U) alive[0] = 0;
+            if (nrec_br[0] < 64) rec_br[0][nrec_br[0]++] = first_s.token_id;
+            else { memmove(rec_br[0], rec_br[0] + 1, 63U * sizeof(uint32_t)); rec_br[0][63] = first_s.token_id; }
+
+            for (int b = 1; b < branches; b++) {
+                LmSampleOut16 sb = first_s;
+                if (forked) {
+                    /* d_xnorm & d_h_q8 already hold final hidden state of last prompt token -> zero re-forward! */
+                    (void)sess_v5_lm_head_sample(s, s->hdr.v5.hidden_dim, n_prompt - 1, &sp_br[b],
+                                                 rec_br[b], nrec_br[b], &sb);
+                }
+                out_br[b][out_len[b]++] = sb.token_id;
+                if (sb.is_eos || sb.token_id == 1U) alive[b] = 0;
+                if (nrec_br[b] < 64) rec_br[b][nrec_br[b]++] = sb.token_id;
+                else { memmove(rec_br[b], rec_br[b] + 1, 63U * sizeof(uint32_t)); rec_br[b][63] = sb.token_id; }
+            }
+
+            for (int step = 1; step < max_toks; step++) {
+                int pos = n_prompt - 1 + step;
+                if (!forked) {
+                    /* Wave V2: stay in fast B=1 mode until entropy >= threshold! */
+                    if (!alive[0]) break;
+                    LmSampleOut16 ns;
+                    uint32_t ctok = out_br[0][out_len[0] - 1];
+                    if (sess_v5_execute_one_token(s, ctok, pos, &sp_br[0], rec_br[0], nrec_br[0], &ns, NULL, NULL) != 0) break;
+                    if (ns.pad >= ent_thresh_mn) {
+                        /* High-entropy decision token -> fork B=4 right here! */
+                        forked = 1;
+                        entropy_fork_step = step;
+                        fork_pref_len = pos + 1;
+                        for (int b = 1; b < branches; b++) {
+                            SESS_CK_CUDA(cudaMemcpyAsync(s->d_br_win_kv[b], s->d_br_win_kv[0],
+                                                         40ULL * 128ULL * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                            SESS_CK_CUDA(cudaMemcpyAsync(s->d_br_comp_kv_st[b], s->d_br_comp_kv_st[0],
+                                                         3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                            SESS_CK_CUDA(cudaMemcpyAsync(s->d_br_comp_sc_st[b], s->d_br_comp_sc_st[0],
+                                                         3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                        }
+                        SESS_CK_CUDA(cudaStreamSynchronize(s->stream));
+                        out_br[0][out_len[0]++] = ns.token_id;
+                        if (ns.is_eos || ns.token_id == 1U) alive[0] = 0;
+                        if (nrec_br[0] < 64) rec_br[0][nrec_br[0]++] = ns.token_id;
+                        else { memmove(rec_br[0], rec_br[0] + 1, 63U * sizeof(uint32_t)); rec_br[0][63] = ns.token_id; }
+                        for (int b = 1; b < branches; b++) {
+                            LmSampleOut16 sb = ns;
+                            (void)sess_v5_lm_head_sample(s, s->hdr.v5.hidden_dim, pos, &sp_br[b], rec_br[b], nrec_br[b], &sb);
+                            out_br[b][out_len[b]++] = sb.token_id;
+                            if (sb.is_eos || sb.token_id == 1U) alive[b] = 0;
+                            if (nrec_br[b] < 64) rec_br[b][nrec_br[b]++] = sb.token_id;
+                            else { memmove(rec_br[b], rec_br[b] + 1, 63U * sizeof(uint32_t)); rec_br[b][63] = sb.token_id; }
+                        }
+                    } else {
+                        for (int b = 0; b < branches; b++) {
+                            out_br[b][out_len[b]++] = ns.token_id;
+                            if (ns.is_eos || ns.token_id == 1U) alive[b] = 0;
+                            if (nrec_br[b] < 64) rec_br[b][nrec_br[b]++] = ns.token_id;
+                            else { memmove(rec_br[b], rec_br[b] + 1, 63U * sizeof(uint32_t)); rec_br[b][63] = ns.token_id; }
+                        }
+                    }
+                } else {
+                    /* True Lockstep Batched B<=4 Forward (shared Q4 MHA64 + deduplicated exact MXFP4!) */
+                    uint32_t b_toks[8];
+                    int      b_pos[8], b_ids[8], b_want[8], b_nrec[8];
+                    Dsv41SampleParams b_sp[8];
+                    uint32_t b_rec[8][64];
+                    LmSampleOut16 b_out[8];
+                    int act = 0;
+                    for (int b = 0; b < branches; b++) {
+                        if (!alive[b]) continue;
+                        b_toks[act] = out_br[b][out_len[b] - 1];
+                        b_pos[act]  = pos;
+                        b_ids[act]  = b;
+                        b_want[act] = 1;
+                        b_sp[act]   = sp_br[b];
+                        b_nrec[act] = nrec_br[b];
+                        memcpy(b_rec[act], rec_br[b], (size_t)nrec_br[b] * sizeof(uint32_t));
+                        act++;
+                    }
+                    if (act == 0) break;
+                    if (sess_v5_forward_multi(s, act, b_toks, b_pos, b_ids, 1, fork_pref_len,
+                                              b_sp, b_rec, b_nrec, b_want, b_out, NULL) != 0) break;
+                    for (int a = 0; a < act; a++) {
+                        int b = b_ids[a];
+                        uint32_t nt = b_out[a].token_id;
+                        out_br[b][out_len[b]++] = nt;
+                        if (nrec_br[b] < 64) rec_br[b][nrec_br[b]++] = nt;
+                        else { memmove(rec_br[b], rec_br[b] + 1, 63U * sizeof(uint32_t)); rec_br[b][63] = nt; }
+                        if (b_out[a].is_eos || nt == 1U) alive[b] = 0;
+                    }
+                }
+            }
+        } else if (use_fast_multi && branches == 1 && enable_mtp3 && s->p10_mtp_full_loaded && temp <= 1e-5f) {
+            /* Wave DS-S4: Lossless MTP-3 Draft + Batched T=4 Causal Verify + Exact N5 KV Rollback! */
+            int g = 0;
+            out_br[0][g++] = first_s.token_id;
+            uint32_t cur_tok = first_s.token_id;
+            uint32_t rec_b[64];
+            memcpy(rec_b, recent, (size_t)n_rec_base * sizeof(uint32_t));
+            int n_rec_b = n_rec_base;
+            if (n_rec_b < 64) rec_b[n_rec_b++] = cur_tok;
+            else { memmove(rec_b, rec_b + 1, 63U * sizeof(uint32_t)); rec_b[63] = cur_tok; }
+            int pos = n_prompt;
+            float h_cur[DSV41_HIDDEN];
+            memcpy(h_cur, h_last_pf, sizeof(h_cur));
+
+            while (g < max_toks && cur_tok != 1U) {
+                int k_draft = max_toks - g - 1;
+                if (k_draft > 3) k_draft = 3;
+                if (k_draft < 1) {
+                    LmSampleOut16 ns;
+                    if (sess_v5_execute_one_token(s, cur_tok, pos, &sp0, rec_b, n_rec_b, &ns, h_cur, NULL) != 0) break;
+                    cur_tok = ns.token_id;
+                    out_br[0][g++] = cur_tok;
+                    pos++;
+                    if (ns.is_eos || cur_tok == 1U) break;
+                    continue;
+                }
+                uint32_t drafts[3];
+                uint32_t d_prev = cur_tok;
+                for (int k = 0; k < k_draft; k++) {
+                    drafts[k] = sess_p8_mtp3_propose_draft(s, k, h_cur, d_prev, &sp0, pos + k);
+                    d_prev = drafts[k];
+                    req_mtp_prop++;
+                }
+                /* Snapshot KV before batched verify so exact rollback restores clean suffix on mismatch */
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_win_kv_snap, s->d_win_kv,
+                                             40ULL * 128ULL * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_kv_state_snap, s->d_comp_kv_state,
+                                             3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_sc_state_snap, s->d_comp_sc_state,
+                                             3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                SESS_CK_CUDA(cudaStreamSynchronize(s->stream));
+
+                int T = 1 + k_draft;
+                uint32_t v_toks[8];
+                int v_pos[8], v_br[8], v_want[8], v_nrec[8];
+                Dsv41SampleParams v_sp[8];
+                uint32_t v_rec[8][64];
+                LmSampleOut16 v_out[8];
+                v_toks[0] = cur_tok;
+                for (int k = 0; k < k_draft; k++) v_toks[1 + k] = drafts[k];
+                for (int t = 0; t < T; t++) {
+                    v_pos[t]  = pos + t;
+                    v_br[t]   = 0;
+                    v_want[t] = 1;
+                    v_sp[t]   = sp0;
+                    v_nrec[t] = n_rec_b;
+                    memcpy(v_rec[t], rec_b, (size_t)n_rec_b * sizeof(uint32_t));
+                }
+                if (sess_v5_forward_multi(s, T, v_toks, v_pos, v_br, 0, 0,
+                                          v_sp, v_rec, v_nrec, v_want, v_out, h_cur) != 0) break;
+
+                int acc = 0;
+                for (int k = 0; k < k_draft; k++) {
+                    if (v_out[k].token_id == drafts[k]) {
+                        acc++;
+                        req_mtp_acc++;
+                    } else {
+                        break;
+                    }
+                }
+                if (acc < k_draft) {
+                    /* Restore KV snapshot and cleanly replay only the accepted tokens so KV has zero polluted suffix! */
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_win_kv, s->d_win_kv_snap,
+                                                 40ULL * 128ULL * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_kv_state, s->d_comp_kv_state_snap,
+                                                 3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_sc_state, s->d_comp_sc_state_snap,
+                                                 3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaStreamSynchronize(s->stream));
+                    int replay_T = 1 + acc;
+                    for (int t = 0; t < replay_T; t++) v_want[t] = 0;
+                    (void)sess_v5_forward_multi(s, replay_T, v_toks, v_pos, v_br, 0, 0,
+                                                v_sp, v_rec, v_nrec, v_want, NULL, h_cur);
+                }
+                /* Emit accepted drafts + 1 exact bonus token from v_out[acc]! */
+                int hit_eos = 0;
+                for (int k = 0; k < acc && g < max_toks; k++) {
+                    out_br[0][g++] = drafts[k];
+                    if (drafts[k] == 1U) { hit_eos = 1; break; }
+                }
+                if (!hit_eos && g < max_toks) {
+                    uint32_t bonus = v_out[acc].token_id;
+                    out_br[0][g++] = bonus;
+                    cur_tok = bonus;
+                    if (bonus == 1U || v_out[acc].is_eos) hit_eos = 1;
+                }
+                pos += (1 + acc);
+                if (hit_eos) break;
+            }
+            out_len[0] = g;
+        } else {
+            /* Standard B=1 decode or legacy fallback */
+            if (branches > 1) {
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_win_kv_snap, s->d_win_kv,
+                                             40ULL * 128ULL * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_kv_snap, s->d_comp_kv,
+                                             4ULL * (size_t)s->csa2_max_comp_ctx * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_kv_state_snap, s->d_comp_kv_state,
+                                             3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_sc_state_snap, s->d_comp_sc_state,
+                                             3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                SESS_CK_CUDA(cudaStreamSynchronize(s->stream));
+            }
+            for (int b = 0; b < branches; b++) {
+                if (b > 0) {
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_win_kv, s->d_win_kv_snap,
+                                                 40ULL * 128ULL * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_kv, s->d_comp_kv_snap,
+                                                 4ULL * (size_t)s->csa2_max_comp_ctx * 512ULL * sizeof(__half), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_kv_state, s->d_comp_kv_state_snap,
+                                                 3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaMemcpyAsync(s->d_comp_sc_state, s->d_comp_sc_state_snap,
+                                                 3ULL * 2ULL * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, s->stream));
+                    SESS_CK_CUDA(cudaStreamSynchronize(s->stream));
+                }
+                Dsv41SampleParams sp = sp0;
+                sp.seed = seed_base + (uint32_t)(b * 7919);
+                if (b > 0 && sp.temperature < 0.15f) sp.temperature = 0.25f + 0.15f * (float)(b - 1);
+
+                uint32_t rec_b[64];
+                memcpy(rec_b, recent, (size_t)n_rec_base * sizeof(uint32_t));
+                int n_rec_b = n_rec_base;
+                int g = 0;
+
+                LmSampleOut16 s0_tok = first_s;
+                if (b > 0) {
+                    if (sess_v5_execute_one_token(s, pids[n_prompt - 1], n_prompt - 1, &sp,
+                                                  rec_b, n_rec_b, &s0_tok, NULL, NULL) != 0) {
+                        out_len[b] = 0;
+                        continue;
+                    }
+                }
+                out_br[b][g++] = s0_tok.token_id;
+                uint32_t cur_tok = s0_tok.token_id;
+                if (n_rec_b < 64) rec_b[n_rec_b++] = cur_tok;
+                else { memmove(rec_b, rec_b + 1, 63U * sizeof(uint32_t)); rec_b[63] = cur_tok; }
+
+                for (int step = 1; step < max_toks && cur_tok != 1U; step++) {
+                    int pos = n_prompt - 1 + step;
+                    LmSampleOut16 ns;
+                    if (sess_v5_execute_one_token(s, cur_tok, pos, &sp, rec_b, n_rec_b, &ns, NULL, NULL) != 0) break;
+                    cur_tok = ns.token_id;
+                    out_br[b][g++] = cur_tok;
+                    if (n_rec_b < 64) rec_b[n_rec_b++] = cur_tok;
+                    else { memmove(rec_b, rec_b + 1, 63U * sizeof(uint32_t)); rec_b[63] = cur_tok; }
+                    if (ns.is_eos || cur_tok == 1U) break;
+                }
+                out_len[b] = g;
+            }
+        }
+        double decode_ms = sess_now_ms() - t_dec0;
+        uint64_t w1 = sess_proc_write_bytes();
+        cudaMemGetInfo(&vfree, &vtot);
+        vused_mib = (double)(vtot - vfree) / (1024.0 * 1024.0);
+        uint64_t d_raw = s->dedup_exp_raw - dr0;
+        uint64_t d_unq = s->dedup_exp_uniq - du0;
+        double dedup_ratio = (d_unq > 0ULL) ? ((double)d_raw / (double)d_unq) : 1.0;
+
+        printf("{\"ok\":true,\"outputs\":[");
+        for (int b = 0; b < branches; b++) {
+            if (b > 0) putchar(',');
+            printf("{\"tokens\":[");
+            for (int i = 0; i < out_len[b]; i++) {
+                if (i > 0) putchar(',');
+                printf("%u", out_br[b][i]);
+            }
+            printf("]}");
+        }
+        printf("],\"prompt_tokens\":%d,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"vram_used_mib\":%.1f,"
+               "\"mxfp4_vram_hits\":%llu,\"mxfp4_ram_hits\":%llu,\"mxfp4_ram_misses\":%llu,"
+               "\"dedup_expert_ratio\":%.3f,\"entropy_fork_step\":%d,"
+               "\"mtp3_proposed\":%u,\"mtp3_accepted\":%u,"
+               "\"pcie_logits_bytes\":0,\"hot_disk_write_delta\":%llu}\n",
+               n_prompt, prefill_ms, decode_ms, vused_mib,
+               (unsigned long long)(s->mxfp4_vram_hits - vh0),
+               (unsigned long long)(s->mxfp4_ram_hits  - rh0),
+               (unsigned long long)(s->mxfp4_ram_misses - rm0),
+               dedup_ratio, entropy_fork_step, req_mtp_prop, req_mtp_acc,
+               (unsigned long long)((w1 > w0) ? (w1 - w0) : 0ULL));
+        fflush(stdout);
+    }
+
+    for (int b = 0; b < 4; b++) free(out_br[b]);
+    free(pids);
+    free(line);
+    return 0;
+}
+
 #ifndef DSV41_BUILD_SHARED_LIB
 int main(int argc, char **argv) {
     const char *wp2_path    = "dsv41_nvme_slice.wp2";
+    const char *csa2_sidecar = NULL;
+    const char *mha64_sidecar = NULL;
+    const char *mha64_q4_sidecar = NULL;
+    const char *mxfp4_index = NULL;
+    int         cpu_cold_mxfp4 = 0;
+    int         vram_mxfp4_slots = -1; /* -1 = auto-fill spare VRAM <= 6.5 GiB! */
+    float       entropy_thresh = 0.0f; /* >0 enables Wave V2 entropy-guided dynamic B=1->B=4 forking */
+    int         enable_mtp3 = 0;
+    int         serve_mode  = 0;
+    int         ram_lru_arg = 4096;
     const char *v5_path     = NULL;
     const char *p7_path     = NULL;
     const char *p8_dsv_path = NULL;
@@ -5670,6 +8020,16 @@ int main(int argc, char **argv) {
     int         p9_ntoks    = 4;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--wp2") == 0 && i + 1 < argc) wp2_path = argv[++i];
+        else if (strcmp(argv[i], "--csa2-sidecar") == 0 && i + 1 < argc) csa2_sidecar = argv[++i];
+        else if (strcmp(argv[i], "--mha64-sidecar") == 0 && i + 1 < argc) mha64_sidecar = argv[++i];
+        else if (strcmp(argv[i], "--mha64-q4-sidecar") == 0 && i + 1 < argc) mha64_q4_sidecar = argv[++i];
+        else if (strcmp(argv[i], "--mxfp4-index") == 0 && i + 1 < argc) mxfp4_index = argv[++i];
+        else if (strcmp(argv[i], "--cpu-cold-mxfp4") == 0) cpu_cold_mxfp4 = 1;
+        else if (strcmp(argv[i], "--vram-mxfp4-slots") == 0 && i + 1 < argc) vram_mxfp4_slots = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--entropy-thresh") == 0 && i + 1 < argc) entropy_thresh = (float)strtod(argv[++i], NULL);
+        else if (strcmp(argv[i], "--mtp3") == 0) enable_mtp3 = 1;
+        else if (strcmp(argv[i], "--serve") == 0) serve_mode = 1;
+        else if (strcmp(argv[i], "--ram-lru") == 0 && i + 1 < argc) ram_lru_arg = atoi(argv[++i]);
         else if (strcmp(argv[i], "--verify-v5") == 0 && i + 1 < argc) v5_path = argv[++i];
         else if (strcmp(argv[i], "--verify-phase7") == 0 && i + 1 < argc) p7_path = argv[++i];
         else if (strcmp(argv[i], "--verify-phase8-dsv41") == 0 && i + 1 < argc) p8_dsv_path = argv[++i];
@@ -5683,6 +8043,17 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--token-id") == 0 && i + 1 < argc) v5_tok_id = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--n-tokens") == 0 && i + 1 < argc) p9_ntoks = atoi(argv[++i]);
         else if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
+    }
+
+    if (serve_mode) {
+        Dsv41GpuSession *ss = jolt_dsv41_session_create(wp2_path, 129280U, mxfp4_index ? 64 : ram_lru_arg);
+        if (!ss) { fprintf(stderr, "ERROR: failed to create --serve session for %s\n", wp2_path); return 40; }
+        int rc_srv = jolt_dsv41_serve_loop(ss, csa2_sidecar, mha64_sidecar, mha64_q4_sidecar,
+                                           mxfp4_index, model_dir, ram_lru_arg, cpu_cold_mxfp4,
+                                           vram_mxfp4_slots, entropy_thresh, enable_mtp3);
+        dsv41_cpu_mxfp4_pool_destroy();
+        jolt_dsv41_session_destroy(ss);
+        return rc_srv;
     }
 
     if (p10_mtp_path) {

@@ -1,0 +1,39 @@
+diff --git a/scripts/serve_softspace_dsv41.sh b/scripts/serve_softspace_dsv41.sh
+new file mode 100755
+index 0000000..1111111
+--- /dev/null
++++ b/scripts/serve_softspace_dsv41.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++# Draft PR patch (UNSENT) for harbor-hf-jobs: drop-in Pure-Softspace DeepSeek-V4.1-Flash server.
++set -euo pipefail
++
++SOFTSPACE_REPO="${SOFTSPACE_LOCAL_AI_DIR:-$(pwd)}"
++BINARY="${DSV41_BINARY:-${SOFTSPACE_REPO}/bin/dsv41_gpu_session}"
++MODEL_DIR="${DSV41_MODEL_DIR:?set DSV41_MODEL_DIR}"
++WP2_PATH="${DSV41_WP2_PATH:?set DSV41_WP2_PATH}"
++MHA64_SIDECAR="${DSV41_MHA64_SIDECAR:?set DSV41_MHA64_SIDECAR}"
++CSA2_SIDECAR="${DSV41_CSA2_SIDECAR:?set DSV41_CSA2_SIDECAR}"
++RAM_LRU="${DSV41_RAM_LRU:-8192}"
++BRANCHES="${DSV41_IPR_BRANCHES:-4}"
++HOST="${SERVE_HOST:-127.0.0.1}"
++PORT="${SERVE_PORT:-8081}"
++MODEL_ID="${DSV41_MODEL_ID:-deepseek-v4.1-flash-softspace-jolt}"
++
++if [[ "${SERVE_EXPOSED:-0}" == "1" ]]; then
++  HOST="0.0.0.0"
++fi
++
++export MODEL_BASE_URL="http://${HOST}:${PORT}/v1"
++
++exec python3 -B -O "${SOFTSPACE_REPO}/gateway/dsv41_openai_harbor_server.py" \
++  --binary "${BINARY}" \
++  --model-dir "${MODEL_DIR}" \
++  --wp2 "${WP2_PATH}" \
++  --mha64-sidecar "${MHA64_SIDECAR}" \
++  --csa2-sidecar "${CSA2_SIDECAR}" \
++  --ram-lru "${RAM_LRU}" \
++  --branches "${BRANCHES}" \
++  --host "${HOST}" \
++  --port "${PORT}" \
++  --model-id "${MODEL_ID}"

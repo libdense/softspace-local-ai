@@ -1,0 +1,53 @@
+{
+  "wave": "DS1-sidecar",
+  "status": "PASS",
+  "version": 2,
+  "file": "dsv41_csa2_sidecar.hwm1",
+  "total_bytes": 57702208,
+  "total_mib": 55.029,
+  "imp3_mac32": "0x69bcf796",
+  "sources": [
+    {
+      "src_idx": 0,
+      "layer_id": 2,
+      "compress_ratio": 2,
+      "has_wgate": true,
+      "wkv_shape": [
+        512,
+        5120
+      ]
+    },
+    {
+      "src_idx": 1,
+      "layer_id": 8,
+      "compress_ratio": 2,
+      "has_wgate": true,
+      "wkv_shape": [
+        512,
+        5120
+      ]
+    },
+    {
+      "src_idx": 2,
+      "layer_id": 14,
+      "compress_ratio": 2,
+      "has_wgate": true,
+      "wkv_shape": [
+        512,
+        5120
+      ]
+    },
+    {
+      "src_idx": 3,
+      "layer_id": 20,
+      "compress_ratio": 1,
+      "has_wgate": false,
+      "wkv_shape": [
+        512,
+        5120
+      ]
+    }
+  ],
+  "mhc_fn_layers": 40,
+  "wall_s": 5.445
+}
