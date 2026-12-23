@@ -516,7 +516,7 @@ def silicon_preflight_score(parsed: dict[str, Any], tools_expected: bool) -> dic
             fn = tc["function"]["name"]
             args = tc.get("_args", {})
             canon_parts.append(f"{fn}:{json.dumps(args, sort_keys=True, separators=(',', ':'))}")
-            if fn == "write_file":
+            if fn in ("write_file", "write"):
                 path = str(args.get("path", ""))
                 body = str(args.get("content", ""))
                 if not path or not body:
@@ -535,6 +535,16 @@ def silicon_preflight_score(parsed: dict[str, Any], tools_expected: bool) -> dic
                         valid = False
                         score -= 60
                         reasons.append("unbalanced_braces")
+            elif fn in ("edit_file", "edit"):
+                path = str(args.get("path", ""))
+                old_s = str(args.get("old_text", args.get("old_str", "")))
+                new_s = str(args.get("new_text", args.get("new_str", "")))
+                if path and old_s and old_s != new_s:
+                    score += 32
+                else:
+                    valid = False
+                    score -= 60
+                    reasons.append("invalid_edit")
             elif fn == "bash":
                 cmd = str(args.get("command", "")).strip()
                 if not cmd:
@@ -549,7 +559,7 @@ def silicon_preflight_score(parsed: dict[str, Any], tools_expected: bool) -> dic
                         valid = False
                         score -= 70
                         reasons.append("bash_syntax_err")
-            elif fn == "read_file":
+            elif fn in ("read_file", "read"):
                 if str(args.get("path", "")).strip():
                     score += 15
                 else:
@@ -726,8 +736,33 @@ class Dsv41HarborCoordinator:
             "brent_pivots": 0,
             "crystals_injected": 0,
             "preflight_pruned_branches": 0,
+            "z1_stop_guard_recoveries": 0,
             "wall_ms_total": 0.0,
         }
+
+    @staticmethod
+    def _can_conclude_messages(messages: list[dict[str, Any]]) -> bool:
+        """Wave Z1: Allow prose-only stop only after a mutating action followed by a passing check."""
+        mutated = False
+        verified_after = False
+        for m in messages:
+            role = m.get("role")
+            if role == "assistant":
+                for tc in (m.get("tool_calls") or []):
+                    fn = str((tc.get("function") or {}).get("name", ""))
+                    if fn in ("write_file", "write", "edit_file", "edit"):
+                        mutated = True
+                        verified_after = False
+                    elif fn == "bash":
+                        raw_a = str((tc.get("function") or {}).get("arguments", ""))
+                        if not any(ro in raw_a for ro in ("cat ", "ls ", "head ", "tail ", "grep ", "find ")):
+                            mutated = True
+                            verified_after = False
+            elif role == "tool":
+                body = _content_to_str(m.get("content", ""))
+                if mutated and ("exit_code=0" in body or "PASS" in body or "ok" in body.lower()):
+                    verified_after = True
+        return mutated and verified_after
 
     def handle_chat(self, req: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -835,6 +870,44 @@ class Dsv41HarborCoordinator:
 
         win = scored[winner_idx]
         parsed_win = win["parsed"]
+        # Wave Z1 Premature-Stop Guard: if tools are enabled and the agent tries to finish without
+        # mutating + verifying the workspace, execute one surgical tool-enforcement recovery turn.
+        if (
+            self.ipr_enabled
+            and bool(tools)
+            and (not parsed_win["tool_calls"])
+            and (not self._can_conclude_messages(messages))
+        ):
+            self.metrics["z1_stop_guard_recoveries"] += 1
+            rec_msgs = list(messages) + [
+                {
+                    "role": "user",
+                    "content": (
+                        "You have not yet applied and verified the fix via tool calls. "
+                        "Do NOT reply with prose only: emit an official DSML tool call (`edit_file`, `write_file`, or `bash`) "
+                        "to apply the fix or run the verification test right now."
+                    ),
+                }
+            ]
+            rec_prompt = format_dsv41_chat_prompt(
+                rec_msgs,
+                tools=tools,
+                thinking=False,
+                reasoning_effort="none",
+                extra_system_hint="\n".join(extra_hints),
+            )
+            rec_ids = self.tokenizer.encode(rec_prompt)
+            rec_raw = self.engine.run_branches(
+                rec_ids, branches=1, max_tokens=min(max_tokens, 384), temperature=0.0, top_p=1.0, seed=seed + 131
+            )
+            r_brs = rec_raw.get("outputs") or rec_raw.get("branches") or []
+            if r_brs:
+                r_toks = [int(t) for t in r_brs[0].get("tokens", [])]
+                r_txt = self.tokenizer.decode(r_toks, strip_eos=True)
+                r_parsed = parse_dsv41_output(r_txt, allowed_tools=allowed_tools)
+                if r_parsed["tool_calls"]:
+                    win = {"tokens": r_toks, "text": r_txt, "parsed": r_parsed, "preflight": silicon_preflight_score(r_parsed, tools_expected=True)}
+                    parsed_win = r_parsed
         clean_tcs = [
             {"id": tc["id"], "type": tc["type"], "function": tc["function"]}
             for tc in parsed_win["tool_calls"]

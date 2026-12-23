@@ -75,13 +75,47 @@ PI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Surgical exact search-and-replace inside an existing workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path"},
+                    "old_text": {"type": "string", "description": "Exact existing text to replace"},
+                    "new_text": {"type": "string", "description": "Replacement text"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
 ]
 
 SYS_PROMPT = (
     "You are an expert software engineering and Linux systems agent operating in an isolated workspace. "
-    "Respond strictly in English. Use read_file, write_file, and bash tools via official DSML tool calls "
-    "to inspect files, apply clean fixes, and run tests to verify your work before finishing."
+    "Respond strictly in English. Use read_file, edit_file, write_file, and bash tools via official DSML tool calls "
+    "to inspect files, apply clean surgical fixes, and run tests to verify your work before finishing."
 )
+
+
+def build_turn0_coalesced_prompt(task: dict[str, Any]) -> str:
+    """Wave S4: Coalesce small workspace files (<= 8 KB total) into Turn-0 to save a full read round-trip."""
+    parts = [str(task["prompt"]).strip()]
+    files = task.get("files") or {}
+    if isinstance(files, dict) and files:
+        budget = 8192
+        listing: list[str] = ["\nWorkspace files materialized (Turn-0 coalesced context):"]
+        for rel in sorted(files.keys()):
+            body = str(files[rel])
+            if len(body) <= budget:
+                listing.append(f"--- FILE: {rel} ---\n{body}\n--- END FILE: {rel} ---")
+                budget -= len(body)
+            else:
+                listing.append(f"- {rel} ({len(body)} bytes; inspect with read_file)")
+        parts.append("\n".join(listing))
+    return "\n\n".join(parts)
 
 
 def wilson_ci95(passed: int, total: int) -> list[float]:
@@ -133,18 +167,29 @@ def exec_tool(workdir: Path, name: str, args_str: str) -> str:
         args = json.loads(args_str) if isinstance(args_str, str) else dict(args_str)
     except Exception:
         return "ERROR: invalid tool arguments JSON"
-    if name == "read_file":
+    if name in ("read_file", "read"):
         p = _safe_path(workdir, str(args.get("path", "")))
         if p is None or not p.exists() or not p.is_file():
             return f"ERROR: file not found: {args.get('path', '')}"
         return p.read_text(encoding="utf-8", errors="replace")[:6000]
-    if name == "write_file":
+    if name in ("write_file", "write"):
         p = _safe_path(workdir, str(args.get("path", "")))
         if p is None:
             return f"ERROR: invalid path: {args.get('path', '')}"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(str(args.get("content", "")), encoding="utf-8")
         return f"Wrote {len(str(args.get('content', '')))} bytes to {args.get('path', '')}"
+    if name in ("edit_file", "edit"):
+        p = _safe_path(workdir, str(args.get("path", "")))
+        if p is None or not p.exists() or not p.is_file():
+            return f"ERROR: file not found: {args.get('path', '')}"
+        old_s = str(args.get("old_text", args.get("old_str", "")))
+        new_s = str(args.get("new_text", args.get("new_str", "")))
+        cur = p.read_text(encoding="utf-8", errors="replace")
+        if not old_s or old_s not in cur:
+            return f"ERROR: old_text not found in {args.get('path', '')}"
+        p.write_text(cur.replace(old_s, new_s, 1), encoding="utf-8")
+        return f"Edited {args.get('path', '')} ({len(old_s)} -> {len(new_s)} chars)"
     if name == "bash":
         cmd = str(args.get("command", "")).strip()
         if not cmd:
@@ -169,9 +214,10 @@ def run_episode(
     with tempfile.TemporaryDirectory(prefix="dsv41_eval_") as tmp:
         workdir = Path(tmp)
         materialize_task(task, workdir)
+        user_prompt = build_turn0_coalesced_prompt(task) if coord.ipr_enabled else str(task["prompt"])
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYS_PROMPT},
-            {"role": "user", "content": str(task["prompt"])},
+            {"role": "user", "content": user_prompt},
         ]
         tool_calls_total = 0
         turns_used = 0
@@ -280,11 +326,15 @@ def main() -> int:
     ap.add_argument("--branches", type=int, default=4)
     ap.add_argument("--max-turns", type=int, default=5)
     ap.add_argument("--max-tokens", type=int, default=384)
+    ap.add_argument("--max-tasks", type=int, default=0, help="Optional cap on tasks (0=all)")
+    ap.add_argument("--arm-b-only", action="store_true", help="Run only Arm B (Zenith-85 v4)")
     ap.add_argument("--receipt", required=True)
     args = ap.parse_args()
 
     pool = json.loads(Path(args.pool).read_text(encoding="utf-8"))
     eval_tasks = [t for t in pool.get("tasks", []) if str(t.get("split", "")).endswith("_eval")]
+    if args.max_tasks > 0:
+        eval_tasks = eval_tasks[: args.max_tasks]
 
     tok = PureStdlibDsv41Tokenizer(Path(args.model_dir))
     eng = Dsv41ServeEngine(
@@ -301,21 +351,32 @@ def main() -> int:
         entropy_thresh=float(args.entropy_thresh),
     )
     try:
-        arm_a = eval_arm(
-            eng,
-            tok,
-            eval_tasks,
-            arm_name="arm_a_plain_1shot",
-            ipr_enabled=False,
-            branches=1,
-            max_turns=args.max_turns,
-            max_tokens=args.max_tokens,
-        )
+        if args.arm_b_only:
+            arm_a = {
+                "arm": "arm_a_skipped",
+                "combined_index": 0.0,
+                "swe_passed": 0,
+                "swe_total": 0,
+                "terminal_passed": 0,
+                "terminal_total": 0,
+                "total_wall_s": 0.0,
+            }
+        else:
+            arm_a = eval_arm(
+                eng,
+                tok,
+                eval_tasks,
+                arm_name="arm_a_plain_1shot",
+                ipr_enabled=False,
+                branches=1,
+                max_turns=args.max_turns,
+                max_tokens=args.max_tokens,
+            )
         arm_b = eval_arm(
             eng,
             tok,
             eval_tasks,
-            arm_name="arm_b_pulsar_ipr_b4",
+            arm_name="arm_b_zenith_v4_pulsar_ipr",
             ipr_enabled=True,
             branches=args.branches,
             max_turns=args.max_turns,

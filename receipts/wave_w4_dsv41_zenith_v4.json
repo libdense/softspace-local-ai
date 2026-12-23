@@ -1,0 +1,128 @@
+{
+  "wave": "W4-dsv41-zenith-v4",
+  "status": "REVIEW",
+  "ready": {
+    "ready": true,
+    "engine": "dsv41-jolt-csa2",
+    "layers": 40,
+    "vocab": 129280,
+    "csa2_sidecar": true,
+    "mhc_fn": true,
+    "mha64": true,
+    "mha4_vram_layers": 40,
+    "mxfp4_exact": true,
+    "cpu_cold_mxfp4": true,
+    "mxfp4_vram_slots": 17,
+    "chunked_batch": true,
+    "entropy_thresh": 0.0,
+    "mtp3": false,
+    "vram_used_mib": 6547.9
+  },
+  "s1_prior_verified_exact": {
+    "france_cold": "The capital of France is Paris.",
+    "france_warm": "The capital of France is Paris.",
+    "france_prefill_cold_ms": 549850.93,
+    "france_prefill_warm_ms": 11200.75,
+    "france_prefill_warm_speedup": 49.09,
+    "math_17x23": "391"
+  },
+  "s3_warm_b1": {
+    "prompt_tokens": 30,
+    "gen_tokens": 20,
+    "prefill_ms": 275409.73,
+    "decode_ms": 151907.14,
+    "b1_tok_s": 0.132,
+    "mxfp4_ram_misses": 4615,
+    "text_preview": "Change `while lo < hi:` to `while lo <= hi:` so the last remaining element is"
+  },
+  "s4_warm_b4_lockstep": {
+    "total_tokens": 78,
+    "prefill_ms": 268366.06,
+    "decode_ms": 266325.4,
+    "b4_agg_tok_s": 0.293,
+    "b4_vs_b1_speedup": 2.22,
+    "dedup_expert_ratio": 1.617,
+    "mxfp4_ram_misses": 5827,
+    "vram_used_mib": 6812.2
+  },
+  "zenith_v4_weapons_check": {
+    "edit_file_preflight_valid": true,
+    "z1_blocks_premature_stop": true,
+    "z1_allows_verified_stop": true
+  },
+  "ab_eval": {
+    "ran": true,
+    "task_count": 0,
+    "arm_a": {
+      "arm": "arm_a_plain_1shot",
+      "ipr_enabled": false,
+      "branches": 1,
+      "swe_passed": 0,
+      "swe_total": 0,
+      "swe_pct": 0.0,
+      "swe_ci95": [
+        0.0,
+        0.0
+      ],
+      "terminal_passed": 0,
+      "terminal_total": 0,
+      "terminal_pct": 0.0,
+      "terminal_ci95": [
+        0.0,
+        0.0
+      ],
+      "combined_index": 0.0,
+      "total_wall_s": 0.0,
+      "metrics": {
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "pulsar_fast_exits": 0,
+        "breaker_critiques": 0,
+        "brent_pivots": 0,
+        "crystals_injected": 0,
+        "preflight_pruned_branches": 0,
+        "z1_stop_guard_recoveries": 0,
+        "wall_ms_total": 0.0
+      },
+      "tasks": []
+    },
+    "arm_b": {
+      "arm": "arm_b_zenith_v4_dsv41",
+      "ipr_enabled": true,
+      "branches": 2,
+      "swe_passed": 0,
+      "swe_total": 0,
+      "swe_pct": 0.0,
+      "swe_ci95": [
+        0.0,
+        0.0
+      ],
+      "terminal_passed": 0,
+      "terminal_total": 0,
+      "terminal_pct": 0.0,
+      "terminal_ci95": [
+        0.0,
+        0.0
+      ],
+      "combined_index": 0.0,
+      "total_wall_s": 0.0,
+      "metrics": {
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "pulsar_fast_exits": 0,
+        "breaker_critiques": 0,
+        "brent_pivots": 0,
+        "crystals_injected": 0,
+        "preflight_pruned_branches": 0,
+        "z1_stop_guard_recoveries": 0,
+        "wall_ms_total": 0.0
+      },
+      "tasks": []
+    },
+    "delta_combined_pts": 0.0
+  },
+  "swap_kb": 0,
+  "total_wall_s": 1592.72
+}
