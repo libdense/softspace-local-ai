@@ -73,6 +73,7 @@ def gate_02_cpu_gateway_setup() -> Tuple[bool, Dict[str, Any]]:
         ("hf_v3_f1_f5_parity", ["./bin/hf_v3_f1_f5_parity", "2"]),
         ("hf_v3_publication_bench", ["./bin/hf_v3_publication_bench"]),
         ("dsv41_sc100m_cpu", ["./bin/dsv41_sc100m_cpu"]),
+        ("qwen4_jolt_sc100m_cpu", ["./bin/qwen4_jolt_sc100m_cpu"]),
         ("pulsar_verify", ["./bin/pulsar", "verify"]),
         ("setup_models:list", [sys.executable, "-B", "-O", "scripts/setup_models.py", "--list"]),
         ("setup_models:detect_hw", [sys.executable, "-B", "-O", "scripts/setup_models.py", "--detect-hw"]),
@@ -96,14 +97,14 @@ def gate_03_binary_hygiene() -> Tuple[bool, Dict[str, Any]]:
     fma_re = re.compile(r"\bv?f(n)?m(add|sub)")
     fma_ops = 0
     if shutil.which("objdump"):
-        for b in ("libsoftdeck.so", "hf_v3_coprocessor", "hf_v3_f1_f5_parity", "hf_v3_publication_bench", "pulsar", "dsv41_sc100m_cpu"):
+        for b in ("libsoftdeck.so", "hf_v3_coprocessor", "hf_v3_f1_f5_parity", "hf_v3_publication_bench", "pulsar", "dsv41_sc100m_cpu", "qwen4_jolt_sc100m_cpu"):
             p = REPO_ROOT / "bin" / b
             if p.exists():
                 _, dis, _ = run_cmd(["objdump", "-d", str(p)])
                 fma_ops += len(fma_re.findall(dis))
     sm75_ldgsts = 0
     if shutil.which("cuobjdump"):
-        for b in ("dsv41_swarmchamber_100m_sm75_sm86", "kimi_k31_session"):
+        for b in ("dsv41_swarmchamber_100m_sm75_sm86", "qwen4_jolt_sc100m_sm75_sm86", "kimi_k31_session"):
             p = REPO_ROOT / "bin" / b
             if p.exists():
                 _, sass, _ = run_cmd(["cuobjdump", "-arch", "sm_75", "-sass", str(p)])
@@ -220,10 +221,41 @@ def gate_06_cuda_self_tests() -> Tuple[bool, Dict[str, Any]]:
     rc, stdout, _ = run_cmd(["./bin/qwen4_swarm_cuda", "--self-test"])
     last_json = next((ln for ln in reversed(stdout.splitlines()) if ln.strip().startswith("{")), "{}")
     j_q4 = json.loads(last_json) if rc == 0 else {}
-    q4_ok = rc == 0 and j_q4.get("self_test") == "PASS" and j_q4.get("o1_vram_kv_mb") == 56.88
-    out["qwen4_swarm_cuda"] = {"pass": q4_ok, "o1_vram_kv_mb": j_q4.get("o1_vram_kv_mb"), "centroid_10m_us": j_q4.get("centroid_10m_us")}
+    q4_ok = (
+        rc == 0
+        and j_q4.get("self_test") == "PASS"
+        and j_q4.get("o1_vram_kv_mb") == 56.88
+        and j_q4.get("jolt_hwm1_tamper_catch") == 128
+        and bool(j_q4.get("jolt_ptree_n5_xor_zero"))
+    )
+    out["qwen4_swarm_cuda"] = {
+        "pass": q4_ok,
+        "o1_vram_kv_mb": j_q4.get("o1_vram_kv_mb"),
+        "centroid_10m_us": j_q4.get("centroid_10m_us"),
+        "jolt_q2lm_gpu_cpu_cos": j_q4.get("jolt_q2lm_gpu_cpu_cos"),
+        "jolt_hwm1_tamper_catch": j_q4.get("jolt_hwm1_tamper_catch"),
+        "jolt_iouring_mode": j_q4.get("jolt_iouring_mode"),
+    }
     if not q4_ok:
         ok = False
+
+    if (REPO_ROOT / "bin/qwen4_jolt_sc100m_sm75_sm86").exists():
+        rc, stdout, _ = run_cmd(["./bin/qwen4_jolt_sc100m_sm75_sm86"])
+        j_qsc = json.loads(stdout.splitlines()[-1]) if rc == 0 and stdout else {}
+        qsc_ok = (
+            rc == 0
+            and j_qsc.get("status") == "PASS"
+            and j_qsc.get("parity_digest") == "0x4c7343e1f7aa244f"
+            and j_qsc.get("hot_disk_write_bytes_delta") == 0
+        )
+        out["qwen4_jolt_sc100m_sm75_sm86"] = {
+            "pass": qsc_ok,
+            "gevals_per_s": j_qsc.get("gevals_per_s"),
+            "t_hot_gpu_ms": j_qsc.get("t_hot_gpu_ms"),
+            "parity_digest": j_qsc.get("parity_digest"),
+        }
+        if not qsc_ok:
+            ok = False
 
     return ok, out
 
@@ -248,7 +280,7 @@ def main() -> int:
         ("02_cpu_gateway_setup", gate_02_cpu_gateway_setup),
         ("03_binary_hygiene_0_fma_0_ldgsts", gate_03_binary_hygiene),
         ("04_wasm_0_import_parity", gate_04_wasm_0_import),
-        ("05_lean4_21_formal_spines", gate_05_lean4_spines),
+        ("05_lean4_22_formal_spines", gate_05_lean4_spines),
         ("06_cuda_bare_silicon_self_tests", gate_06_cuda_self_tests),
         ("07_pdf_and_zenodo_metadata", gate_07_pdf_and_metadata),
     ]

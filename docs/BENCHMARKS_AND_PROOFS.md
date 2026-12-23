@@ -4,7 +4,9 @@ Every number below is backed by live compiled bare-silicon runs and machine-read
 
 ## 1. live bare-silicon receipts bundled in this repository
 
-- [`receipts/qwen4_1t_selftest_sm86.txt`](../receipts/qwen4_1t_selftest_sm86.txt): live rtx 3070 `qwen4_swarm_cuda --self-test` verifying `56.88 mib` fixed `o(1)` gpu kv, `26.68 us` (`1m`) / `35.42 us` (`10m`) l2 fingerprint scans, `0` `1t` rope errors (`466.0x` early resolution gain), `0.998283` `d4` kv cosine, `1.964x` mse cut, `0.0` `n5` unwind error, `0 b` disk reads, `0 b` pcie logits, `zero_stl: true`.
+- [`receipts/qwen4_1t_selftest_sm86.txt`](../receipts/qwen4_1t_selftest_sm86.txt): live rtx 3070 `qwen4_swarm_cuda --self-test` verifying `56.88 mib` fixed `o(1)` gpu kv, `26.73 us` (`1m`) / `35.52 us` (`10m`) l2 fingerprint scans, `0` `1t` rope errors (`466.0x` early resolution gain), `0.998283` `d4` kv cosine, `1.964x` mse cut, `0.999998` `q2lm` gpu/cpu parity, `10,304 b` l1d `hwm1` state table (`128/128` tamper catch), `2e-6` portable wmma max err, `16,384 b` l1d `n5` prefix-tree (`memcmp == 0`), `io_uring` fixed buffers (`mode=2`), `0` `sm_75 ldgsts`, `0 b` disk reads, `0 b` pcie logits, `zero_stl: true`.
+- [`receipts/qwen4_jolt_sc100m_sm86.json`](../receipts/qwen4_jolt_sc100m_sm86.json): live `sm_75 + sm_86` dual-compiled `108.68m`-eval verification kernel executing `108,684,768` real evals in `2.166 ms` (`50.18 gevals/s`, `100%` Byzantine catch, bit-exact cpu/gpu parity `0x4c7343e1f7aa244f`, `0` `sm_75 ldgsts`, `0 b` gpu stack/spills, `0` `cudaMemset`, `0 b` hot disk).
+- [`receipts/qwen4_jolt_fusion_live_sm86.json`](../receipts/qwen4_jolt_fusion_live_sm86.json): live real-weight `Qwen/Qwen4-35B-A3B` A/B shootout (`70.95 tok/s` `b=4` = `6.02x` speedup & `7.53x` pcie cut; `37.55 tok/s` warm / `27.21 tok/s` cold `b=1` = `5.86x` cold speedup & `64/64` exact tokens; `23.87 tok/s` `io_uring` nvme streaming in `2.08 gib` peak ram, `0 b` swap, `3.2 s` boot).
 - [`receipts/jolt_dsv41_100m_sm86.json`](../receipts/jolt_dsv41_100m_sm86.json): live `sm_75 + sm_86` dual-compiled `100m` verification kernel executing `106,620,000` active evals in `7.390 ms` (`14.43b evals/s`, `96.0%` active / `4.0%` reserve / `0%` dormant, `100%` Byzantine catch, bit-exact cpu/gpu parity `0x000002f81b69808f`, `0` `sm_75 ldgsts`, `0 b` hot disk).
 - [`receipts/coprocessor_f1_f5_sm86.json`](../receipts/coprocessor_f1_f5_sm86.json): live rtx 3070 `hyperfactor-ipr` fused verification kernel executing `113,541,120` real evals in `2.258 ms` (`50.27-50.49 gevals/s`, `100%` Byzantine catch, parity `0xafed657aecc5aa31`).
 - [`receipts/verify_all_report.json`](../receipts/verify_all_report.json): full 7-gate clean-room verification report (`7/7 pass`).
@@ -25,6 +27,7 @@ All 21 modules in [`lean/`](../lean/) compile live under `lean -DwarningAsError=
 | module (`lean/`) | decls | properties proved |
 | :--- | ---: | :--- |
 | `JoltSoftspaceProofs.lean` | `126` | `jolt` streaming roofline, `hwm1` slab sealing, `mtp-3` `n5` xor rewind, vacuum skipping, zero-swap invariant |
+| `Qwen4JoltFusionProofs.lean` | `9` | `q2lm` algebraic bijection, `10,240 b <= 16 kib` l1d state table, stay-local gpu/cpu partition conservation, `n5` xor kv rewind, hutter `2x` mdl cutoff, `2x` slab halving |
 | `SoftspaceCrystalStdlibProofs.lean` | `38` | sealed crystal stdlib invariants, `hwm1` authentication, deterministic slot packing |
 | `HyperFactoredFrontierProofs.lean` | `28` | `sheaf-ipr` gluing & `o(deg)` csr rollback, `n3a` known-bits wrap-sound `tnum_add` & `rv32i` mem-safety, `eqsat-ipr` congruence closure |
 | `SoftDeckProofs.lean` | `19` | multi-limb bijection, `softwarp` exact-quota bijection, barrett `mulhi`, `pass-h` involution, `n5` rewind |

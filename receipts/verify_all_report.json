@@ -47,6 +47,10 @@
           "rc": 0,
           "ok": true
         },
+        "qwen4_jolt_sc100m_cpu": {
+          "rc": 0,
+          "ok": true
+        },
         "pulsar_verify": {
           "rc": 0,
           "ok": true
@@ -99,7 +103,7 @@
         }
       }
     },
-    "05_lean4_21_formal_spines": {
+    "05_lean4_22_formal_spines": {
       "pass": true,
       "info": {
         "HyperFactoredCoreUnificationProofs.lean": {
@@ -113,6 +117,10 @@
         "JoltSoftspaceProofs.lean": {
           "pass": true,
           "decls": 126
+        },
+        "Qwen4JoltFusionProofs.lean": {
+          "pass": true,
+          "decls": 9
         },
         "SoftDeckProofs.lean": {
           "pass": true,
@@ -187,8 +195,8 @@
           "decls": 6
         },
         "_summary": {
-          "modules": 21,
-          "total_decls": 363
+          "modules": 22,
+          "total_decls": 372
         }
       }
     },
@@ -200,18 +208,27 @@
         },
         "hyperfactored_v3_f1_f5_sm86": {
           "pass": true,
-          "gevals_per_sec": 50.222,
+          "gevals_per_sec": 43.408,
           "parity_xor": "0xafed657aecc5aa31"
         },
         "dsv41_swarmchamber_100m_sm75_sm86": {
           "pass": true,
           "parity_50k_xor": "0x000002f81b69808f",
-          "T_hot_GPU_ms": 8.212
+          "T_hot_GPU_ms": 8.775
         },
         "qwen4_swarm_cuda": {
           "pass": true,
           "o1_vram_kv_mb": 56.88,
-          "centroid_10m_us": 35.43
+          "centroid_10m_us": 33.64,
+          "jolt_q2lm_gpu_cpu_cos": 0.999998,
+          "jolt_hwm1_tamper_catch": 128,
+          "jolt_iouring_mode": 2
+        },
+        "qwen4_jolt_sc100m_sm75_sm86": {
+          "pass": true,
+          "gevals_per_s": 53.23,
+          "t_hot_gpu_ms": 2.042,
+          "parity_digest": "0x4c7343e1f7aa244f"
         }
       }
     },

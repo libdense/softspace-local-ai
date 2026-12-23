@@ -1,0 +1,81 @@
+{
+  "campaign": "qwen4_35b_a3b_softspace_1t_x_jolt_fusion",
+  "hardware": "NVIDIA GeForce RTX 3070 (8 GiB, sm_86) + AMD Ryzen 5 5600X (6C AVX2)",
+  "model": "Qwen/Qwen4-35B-A3B (40 layers, 256 experts/layer, top-8)",
+  "quality_and_coherence": {
+    "certified_default_quant": "q4_0 (0.999145 expert cosine, 64/64 bit-exact coherent English token parity vs baseline)",
+    "q2lm_empirical_finding": "2.25-bit symmetric {-3,-1,+1,+3} doubles VRAM LRU slots (1,341 -> 2,869) and achieves 0.999998 GPU/CPU kernel parity, but degrades multi-sentence coherence on 512-dim Qwen4 SwiGLU experts without a zero level; kept opt-in (--expert-q2lm) under Hutter 2x MDL / Lexicographic Safety discipline."
+  },
+  "live_ab_results_q4_0_coherent": {
+    "b4_concurrent_batched_decode": {
+      "baseline_tok_s": 11.785,
+      "baseline_h2d_gib": 32.90,
+      "upgraded_cold_tok_s": 70.946,
+      "upgraded_warm_tok_s": 69.782,
+      "upgraded_cold_h2d_gib": 6.11,
+      "upgraded_warm_h2d_gib": 4.37,
+      "speedup_x": 6.02,
+      "pcie_cut_x": 7.53,
+      "cpu_avx2_cold_experts_cold_turn": 13390,
+      "o1_vram_kv_mb": 62.51,
+      "pcie_logits_bytes": 0
+    },
+    "b1_single_stream_spec4_cold": {
+      "baseline_tok_s": 4.644,
+      "baseline_h2d_gib": 8.89,
+      "baseline_spec_accept_rate": 0.7705,
+      "upgraded_tok_s": 27.210,
+      "upgraded_h2d_gib": 3.81,
+      "upgraded_spec_accept_rate": 0.9423,
+      "speedup_x": 5.86,
+      "pcie_cut_x": 2.33,
+      "cpu_avx2_cold_experts": 3236,
+      "exact_token_match": "64/64"
+    },
+    "b1_single_stream_spec4_warm": {
+      "prior_record_tok_s": 24.83,
+      "baseline_h2d_gib": 4.65,
+      "upgraded_tok_s": 37.547,
+      "upgraded_h2d_gib": 1.12,
+      "upgraded_spec_accept_rate": 0.9423,
+      "upgraded_warm_prefill_ms": 10.0,
+      "speedup_vs_prior_x": 1.51,
+      "pcie_cut_x": 4.15,
+      "o1_vram_kv_mb": 56.88
+    },
+    "q5_iouring_low_ram_nvme_stream": {
+      "startup_s": 3.2,
+      "baseline_ram_startup_s": 14.3,
+      "startup_speedup_x": 4.47,
+      "peak_ram_vmhwm_gib": 2.08,
+      "steady_ram_vmrss_gib": 1.94,
+      "baseline_ram_gib": 21.6,
+      "ram_cut_x": 10.4,
+      "vm_swap_bytes": 0,
+      "cold_tok_s": 15.053,
+      "warm_tok_s": 23.873,
+      "warm_spec_accept_rate": 1.0000
+    }
+  },
+  "swarmchamber_100m_verifier": {
+    "candidates": 1572864,
+    "total_evals": 108684768,
+    "t_hot_gpu_ms": 2.166,
+    "gevals_per_s": 50.18,
+    "byzantine_catch_pct": 100.0,
+    "cpu_gpu_parity_digest": "0x4c7343e1f7aa244f",
+    "sm75_ldgsts": 0,
+    "gpu_stack_bytes": 0,
+    "gpu_spills": 0,
+    "hot_disk_write_bytes_delta": 0,
+    "cuda_memset_calls": 0
+  },
+  "formal_lean4_spine": {
+    "file": "lean/Qwen4JoltFusionProofs.lean",
+    "theorems": 9,
+    "sorry_count": 0,
+    "custom_axioms": 0,
+    "native_decide": 0,
+    "warnings_as_errors": true
+  }
+}
