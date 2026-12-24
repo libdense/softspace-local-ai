@@ -105,7 +105,7 @@ bin/qwen4_iouring_merlin.o: engines/qwen4_1t/qwen4_iouring_merlin.c engines/qwen
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Iengines/qwen4_1t -c $< -o $@
 
-bin/qwen4_swarm_cuda: engines/qwen4_1t/qwen4_swarm_cuda.cu engines/qwen4_1t/kv_cavity_o1.cuh engines/qwen4_1t/hwm1_n2_mlora.cuh engines/qwen4_1t/qwen4_hwm1_state_table.h engines/qwen4_1t/qwen4_q2lm_kernels.cuh engines/qwen4_1t/qwen4_wmma_prefill.cuh bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o
+bin/qwen4_swarm_cuda: engines/qwen4_1t/qwen4_swarm_cuda.cu engines/qwen4_1t/kv_cavity_o1.cuh engines/qwen4_1t/hwm1_n2_mlora.cuh engines/qwen4_1t/qwen4_entropy_tree.cuh engines/qwen4_1t/qwen4_mlora_train_n4.cuh engines/qwen4_1t/qwen4_hwm1_state_table.h engines/qwen4_1t/qwen4_q2lm_kernels.cuh engines/qwen4_1t/qwen4_wmma_prefill.cuh bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o
 	@mkdir -p bin
 	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86 --fmad=false -Iengines/qwen4_1t $< bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o -lcublas -Xlinker -lpthread -lm -o $@
 

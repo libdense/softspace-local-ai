@@ -1075,7 +1075,7 @@ def main() -> int:
     ap.add_argument("--ram-lru", type=int, default=2048, help="Host RAM expert LRU cache slots")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--model-id", default="deepseek-v4.1-flash-softspace-jolt")
+    ap.add_argument("--model-id", default="dsv41-softspace-shadow")
     ap.add_argument("--branches", type=int, default=4)
     ap.add_argument("--disable-ipr", action="store_true", help="Plain 1-shot mode (Arm A baseline)")
     ap.add_argument(

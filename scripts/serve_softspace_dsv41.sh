@@ -30,7 +30,7 @@ ENABLE_MTP3="${DSV41_MTP3:-0}"
 RAM_LRU="${DSV41_RAM_LRU:-2048}"
 BRANCHES="${DSV41_IPR_BRANCHES:-1}"
 STRICT_OPENEVALS="${STRICT_OPENEVALS:-1}"
-MODEL_ID="${MODEL_ID:-deepseek-v4.1-flash-softspace-jolt}"
+MODEL_ID="${MODEL_ID:-dsv41-softspace-shadow}"
 
 if [[ -z "${MHA64_Q4_SIDECAR}" && -z "${MHA64_SIDECAR}" ]]; then
     echo "ERROR: Set DSV41_MHA64_Q4_SIDECAR (or DSV41_MHA64_SIDECAR)" >&2
@@ -105,7 +105,7 @@ for _ in $(seq 1 180); do
 done
 health || { echo "[serve_softspace_dsv41] Not healthy after 360s" >&2; tail -60 "${LOG}" >&2; exit 1; }
 
-export MODEL_BASE_URL="http://127.0.0.1:${PORT}/v1" MODEL_ID="${MODEL_ID}" PROVIDER="softspace"
+export MODEL_BASE_URL="http://127.0.0.1:${PORT}/v1" MODEL_ID="${MODEL_ID}" PROVIDER="jolt"
 export PATH="${HARBOR_VENV:+${HARBOR_VENV}/bin:}${PATH}"
 
 if [[ "${LLAMA_BENCH:-0}" == "1" ]]; then

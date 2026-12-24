@@ -10,7 +10,10 @@
 
 ## model and runtime submission
 
-- **display name:** `deepseek-v4.1-flash (pure-softspace jolt + pbit x pulsar mixed-lattice)`
+- **model id (`MODEL_ID`):** `dsv41-softspace-shadow`
+- **harness / provider (`PROVIDER`):** `jolt` (replaces `ollama`)
+- **display name:** `dsv41-softspace-shadow (pure-softspace jolt + pbit x pulsar mixed-lattice)`
+- **naming note:** `-shadow` denotes offline pure-softspace fp32 `n4` shadow-master weight baking only; under `--strict-openevals`, server-side shadow sandbox execution is disabled (`0` hidden retries, `1` forward pass per turn).
 - **base checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash` (40 layers, 384 routed experts, 6 active per token, 129,280 vocab, `262,144` context)
 - **runtime:** pure-softspace `jolt` (`bin/dsv41_gpu_session`, portable `sm_75`/`sm_86` + `compute_86` ptx for `sm_90` h200 and `sm_120` rtx pro 6000, `SM75_LDGSTS=0`, zero ollama/vllm/llama.cpp/pytorch)
 - **memory footprint & scaling:**

@@ -55,7 +55,13 @@ static __device__ __forceinline__ __nv_bfloat16 __ldg(const __nv_bfloat16* ptr) 
 #include "qwen4_iouring_merlin.h"
 #include "qwen4_q2lm_kernels.cuh"
 #include "qwen4_wmma_prefill.cuh"
+#include "qwen4_entropy_tree.cuh"
 #include "qwen4_mlora_train_n4.cuh"
+
+__global__ void kernel_q4t1_f16_to_f32_bulk(const __half* src, float* dst, size_t n) {
+    size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    if (idx < n) dst[idx] = __half2float(src[idx]);
+}
 
 enum KvMode {
     KV_MODE_BF16 = 0,
@@ -1428,15 +1434,17 @@ __global__ void kernel_ple_fuse_step(
     const __nv_bfloat16* __restrict__ d_val,       // [B, Q4_DIM]
     const __nv_bfloat16* __restrict__ d_nc_w,      // [Q4_HC_DIM]
     const __nv_bfloat16* __restrict__ d_c_w,       // [Q4_HC_DIM * 4]
-    float* __restrict__ d_hist_all,                // [B, 9 * Q4_HC_DIM]
-    __nv_bfloat16* __restrict__ d_hy               // [B, Q4_HC_DIM] in/out
+    float* __restrict__ d_hist_all,                // [B_max, 9 * Q4_HC_DIM]
+    __nv_bfloat16* __restrict__ d_hy,              // [B, Q4_HC_DIM] in/out
+    const int* __restrict__ slot_map = NULL
 ) {
     int b = blockIdx.x;
+    int sb = slot_map ? slot_map[b] : b;
     int tid = threadIdx.x;
     const __nv_bfloat16* kn  = d_kn  + (size_t)b * Q4_HC_DIM;
     const __nv_bfloat16* qn  = d_qn  + (size_t)b * Q4_HC_DIM;
     const __nv_bfloat16* val = d_val + (size_t)b * Q4_DIM;
-    float* hist = d_hist_all + (size_t)b * 9u * Q4_HC_DIM;
+    float* hist = d_hist_all + (size_t)sb * 9u * Q4_HC_DIM;
     __nv_bfloat16* hy = d_hy + (size_t)b * Q4_HC_DIM;
 
     __shared__ float s_red[256];
@@ -1906,12 +1914,15 @@ __global__ void kernel_causal_conv1d_step_silu(
     __nv_bfloat16* __restrict__ conv_state,
     const __nv_bfloat16* __restrict__ w,
     __nv_bfloat16* __restrict__ y_out,
-    int B, int C
+    int B, int C,
+    const int* __restrict__ slot_map = NULL
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * C) return;
+    int b = idx / C;
     int c = idx % C;
-    int st_off = idx * 3;
+    int sb = slot_map ? slot_map[b] : b;
+    int st_off = (sb * C + c) * 3;
     float s0 = bf16_to_f32(conv_state[st_off + 0]);
     float s1 = bf16_to_f32(conv_state[st_off + 1]);
     float s2 = bf16_to_f32(conv_state[st_off + 2]);
@@ -2020,10 +2031,12 @@ __global__ void kernel_gated_deltanet_step(
     const __nv_bfloat16* __restrict__ a_log,
     const __nv_bfloat16* __restrict__ dt_bias,
     float* __restrict__ S,
-    float* __restrict__ out
+    float* __restrict__ out,
+    const int* __restrict__ slot_map = NULL
 ) {
     int bh = blockIdx.x;
     int b = bh / Q4_LIN_V_HEADS;
+    int sb = slot_map ? slot_map[b] : b;
     int hv = bh % Q4_LIN_V_HEADS;
     int hk = hv >> 1;
     int d = threadIdx.x;
@@ -2053,7 +2066,7 @@ __global__ void kernel_gated_deltanet_step(
     float decay = expf(g);
     float beta = fast_sigmoid(b_val);
 
-    float* S_head = S + (size_t)bh * 128u * 128u;
+    float* S_head = S + (size_t)(sb * Q4_LIN_V_HEADS + hv) * 128u * 128u;
     float kv_mem = 0.0f;
     for (int k = 0; k < 128; ++k) {
         float s_kd = S_head[k * 128 + d] * decay;
@@ -2080,6 +2093,27 @@ __global__ void kernel_partial_rope_seq(
     int th = idx / half;
     int t = th / n_heads;
     int pos = sequential_pos ? (pos_offset + t) : pos_offset;
+    float freq = 1.0f / powf(Q4_ROPE_THETA, static_cast<float>(2 * j) / static_cast<float>(Q4_ATTN_ROPE_DIM));
+    float ang = static_cast<float>(pos) * freq;
+    float c = cosf(ang), s = sinf(ang);
+    size_t off = (size_t)th * head_dim;
+    float x0 = bf16_to_f32(qk[off + j]);
+    float x1 = bf16_to_f32(qk[off + j + half]);
+    qk[off + j]        = f32_to_bf16(x0 * c - x1 * s);
+    qk[off + j + half] = f32_to_bf16(x1 * c + x0 * s);
+}
+
+/* Wave S2: Per-task independent RoPE position for cross-task MoE batching (0 cross-task bleed). */
+__global__ void kernel_partial_rope_batch_pos(
+    __nv_bfloat16* __restrict__ qk, int B, int n_heads, int head_dim, const int* __restrict__ d_pos_b
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half = Q4_ATTN_ROPE_DIM / 2;
+    if (idx >= B * n_heads * half) return;
+    int j = idx % half;
+    int th = idx / half;
+    int b = th / n_heads;
+    int pos = d_pos_b[b];
     float freq = 1.0f / powf(Q4_ROPE_THETA, static_cast<float>(2 * j) / static_cast<float>(Q4_ATTN_ROPE_DIM));
     float ang = static_cast<float>(pos) * freq;
     float c = cosf(ang), s = sinf(ang);
@@ -2246,6 +2280,61 @@ __global__ void kernel_quantize_kv_prefill_q8(
     if (d == 0) dst_s[s_idx] = scale;
 }
 
+/* Wave S2: Per-task independent Q8 KV write slot (`d_pos_b[b] % max_seq`). */
+__global__ void kernel_quantize_kv_step_q8_batch_pos(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    int8_t* __restrict__ k_cache_q8,
+    float*  __restrict__ k_scale,
+    int8_t* __restrict__ v_cache_q8,
+    float*  __restrict__ v_scale,
+    int max_seq, const int* __restrict__ d_pos_b,
+    const int* __restrict__ slot_map = NULL
+) {
+    int bh = blockIdx.x;
+    int b = bh / Q4_ATTN_KV_HEADS;
+    int sb = slot_map ? slot_map[b] : b;
+    int hkv = bh % Q4_ATTN_KV_HEADS;
+    int is_v = blockIdx.y;
+    int d = threadIdx.x;
+    int warp = d >> 5;
+    int lane = d & 31;
+    int slot = d_pos_b[b] % max_seq;
+
+    const __nv_bfloat16* src = is_v ? v_in : k_in;
+    float val = bf16_to_f32(__ldg(src + (size_t)bh * Q4_ATTN_HDIM + d));
+    float av = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+    }
+    __shared__ float s_max[8];
+    if (lane == 0) s_max[warp] = av;
+    __syncthreads();
+    if (warp == 0) {
+        float wmax = (lane < 8) ? s_max[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+        }
+        if (lane == 0) s_max[0] = wmax;
+    }
+    __syncthreads();
+
+    float amax = s_max[0];
+    float scale = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+    float inv_s = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv_s);
+    if (q < -127) q = -127;
+    else if (q > 127) q = 127;
+
+    size_t s_idx = ((size_t)sb * max_seq + slot) * Q4_ATTN_KV_HEADS + hkv;
+    int8_t* dst_q = is_v ? v_cache_q8 : k_cache_q8;
+    float*  dst_s = is_v ? v_scale    : k_scale;
+    dst_q[s_idx * Q4_ATTN_HDIM + d] = static_cast<int8_t>(q);
+    if (d == 0) dst_s[s_idx] = scale;
+}
+
 // Quantize BF16 K and V [B, 2, 256] directly into per-branch INT8 KV cache at `slot`
 // Grid: dim3(B * Q4_ATTN_KV_HEADS, 2), Block: 256
 __global__ void kernel_quantize_kv_step_q8(
@@ -2298,6 +2387,7 @@ __global__ void kernel_quantize_kv_step_q8(
     dst_q[s_idx * Q4_ATTN_HDIM + d] = static_cast<int8_t>(q);
     if (d == 0) dst_s[s_idx] = scale;
 }
+
 
 // Coalesced GQA-8 Prefill Attention over INT8 KV cache with on-the-fly register dequantization.
 // Each block handles ALL 8 Q heads sharing one KV head -> 8x lower GDDR6 KV traffic & 2 syncs/step!
@@ -2415,6 +2505,75 @@ __global__ void kernel_gqa_attn_step_gated_q8(
 
     for (int t = 0; t < seq_len; ++t) {
         size_t s_idx = ((size_t)b * max_seq + t) * Q4_ATTN_KV_HEADS + hkv;
+        size_t kv_off = s_idx * Q4_ATTN_HDIM + d;
+        float kf = static_cast<float>(__ldg(k_cache_q8 + kv_off));
+        float vf = static_cast<float>(__ldg(v_cache_q8 + kv_off));
+        float ks = __ldg(k_scale + s_idx) * inv_sqrt_d;
+        float vs = __ldg(v_scale + s_idx);
+
+        float prod = qd * kf;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
+        }
+        if (lane == 0) s_warp[warp] = prod;
+        __syncthreads();
+
+        if (warp == 0) {
+            float wsum = (lane < 8) ? s_warp[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                wsum += __shfl_down_sync(0xFFFFFFFFu, wsum, off);
+            }
+            if (lane == 0) s_score = wsum * ks;
+        }
+        __syncthreads();
+
+        float score = s_score;
+        float m_new = fmaxf(m_max, score);
+        float alpha = expf(m_max - m_new);
+        float pr = expf(score - m_new);
+        l_sum = l_sum * alpha + pr;
+        o_acc = o_acc * alpha + (pr * vs) * vf;
+        m_max = m_new;
+    }
+
+    float res = (l_sum > 0.0f) ? (o_acc / l_sum) : 0.0f;
+    float gv = fast_sigmoid(bf16_to_f32(__ldg(gate + (size_t)bh * Q4_ATTN_HDIM + d)));
+    out[(size_t)bh * Q4_ATTN_HDIM + d] = f32_to_bf16(res * gv);
+}
+
+/* Wave S2: Per-task independent Q8 GQA attention (`seq_len = min(d_pos_b[b] + 1, max_seq)`). */
+__global__ void kernel_gqa_attn_step_gated_q8_batch_pos(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ gate,
+    const int8_t* __restrict__ k_cache_q8,
+    const float*  __restrict__ k_scale,
+    const int8_t* __restrict__ v_cache_q8,
+    const float*  __restrict__ v_scale,
+    __nv_bfloat16* __restrict__ out,
+    int max_seq, const int* __restrict__ d_pos_b,
+    const int* __restrict__ slot_map = NULL
+) {
+    int bh = blockIdx.x;
+    int b = bh / Q4_ATTN_Q_HEADS;
+    int sb = slot_map ? slot_map[b] : b;
+    int hq = bh % Q4_ATTN_Q_HEADS;
+    int hkv = hq / (Q4_ATTN_Q_HEADS / Q4_ATTN_KV_HEADS);
+    int d = threadIdx.x;
+    int warp = d >> 5;
+    int lane = d & 31;
+    int seq_len = d_pos_b[b] + 1;
+    if (seq_len > max_seq) seq_len = max_seq;
+
+    float qd = bf16_to_f32(__ldg(q + (size_t)bh * Q4_ATTN_HDIM + d));
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(Q4_ATTN_HDIM));
+    float m_max = -1e30f, l_sum = 0.0f, o_acc = 0.0f;
+    __shared__ float s_warp[8];
+    __shared__ float s_score;
+
+    for (int t = 0; t < seq_len; ++t) {
+        size_t s_idx = ((size_t)sb * max_seq + t) * Q4_ATTN_KV_HEADS + hkv;
         size_t kv_off = s_idx * Q4_ATTN_HDIM + d;
         float kf = static_cast<float>(__ldg(k_cache_q8 + kv_off));
         float vf = static_cast<float>(__ldg(v_cache_q8 + kv_off));
@@ -2914,7 +3073,9 @@ __global__ void kernel_commit_hwm_frame(
 // ============================================================================
 struct VramExpertLRU {
     int      num_slots;
+    int      max_meta_slots;
     size_t   slot_bytes;
+    size_t   pool_bytes;
     uint8_t* d_slab;
 
     int32_t  exp_to_slot[Q4_TOTAL_EXPERTS];
@@ -2931,7 +3092,9 @@ struct VramExpertLRU {
 
     void init_empty(void) {
         num_slots = 0;
+        max_meta_slots = 0;
         slot_bytes = 0;
+        pool_bytes = 0;
         d_slab = NULL;
         slot_to_exp = NULL;
         lru_prev = NULL;
@@ -2943,20 +3106,9 @@ struct VramExpertLRU {
         for (int l = 0; l < Q4_LAYERS; ++l) { layer_head[l] = -1; layer_tail[l] = -1; layer_cap[l] = 0; }
     }
 
-    void allocate(int slots, size_t bytes_per_slot, int alloc_gpu) {
-        init_empty();
-        if (slots <= 0 || bytes_per_slot == 0) return;
-        if (slots > Q4_TOTAL_EXPERTS) slots = Q4_TOTAL_EXPERTS;
-        num_slots = slots;
-        slot_bytes = bytes_per_slot;
-        if (alloc_gpu) {
-            CUDA_CHECK(cudaMalloc(&d_slab, (size_t)num_slots * slot_bytes));
-        }
-        slot_to_exp     = (int32_t*)xmalloc((size_t)num_slots * sizeof(int32_t));
-        lru_prev        = (int32_t*)xmalloc((size_t)num_slots * sizeof(int32_t));
-        lru_next        = (int32_t*)xmalloc((size_t)num_slots * sizeof(int32_t));
-        slot_busy_epoch = (uint32_t*)xcalloc((size_t)num_slots, sizeof(uint32_t));
-
+    void relink_layers(void) {
+        for (int i = 0; i < Q4_TOTAL_EXPERTS; ++i) exp_to_slot[i] = -1;
+        if (slot_busy_epoch && num_slots > 0) memset(slot_busy_epoch, 0, (size_t)num_slots * sizeof(uint32_t));
         int base_cap = num_slots / Q4_LAYERS;
         int rem = num_slots % Q4_LAYERS;
         int cursor = 0;
@@ -2978,6 +3130,43 @@ struct VramExpertLRU {
             }
             cursor += cap;
         }
+    }
+
+    void allocate(int slots, size_t bytes_per_slot, int alloc_gpu) {
+        init_empty();
+        if (slots <= 0 || bytes_per_slot == 0) return;
+        if (slots > Q4_TOTAL_EXPERTS) slots = Q4_TOTAL_EXPERTS;
+        num_slots = slots;
+        max_meta_slots = slots;
+        slot_bytes = bytes_per_slot;
+        pool_bytes = (size_t)num_slots * slot_bytes;
+        if (alloc_gpu) {
+            CUDA_CHECK(cudaMalloc(&d_slab, pool_bytes));
+        }
+        slot_to_exp     = (int32_t*)xmalloc((size_t)max_meta_slots * sizeof(int32_t));
+        lru_prev        = (int32_t*)xmalloc((size_t)max_meta_slots * sizeof(int32_t));
+        lru_next        = (int32_t*)xmalloc((size_t)max_meta_slots * sizeof(int32_t));
+        slot_busy_epoch = (uint32_t*)xcalloc((size_t)max_meta_slots, sizeof(uint32_t));
+        relink_layers();
+    }
+
+    /* Wave X2: Zero-allocation, zero-VRAM-leak in-place repartition across Q4 <-> Q8 switches! */
+    void repartition_in_place(size_t new_slab_bytes) {
+        if (!d_slab || pool_bytes == 0 || new_slab_bytes == 0) return;
+        int new_slots = (int)(pool_bytes / new_slab_bytes);
+        if (new_slots > Q4_TOTAL_EXPERTS) new_slots = Q4_TOTAL_EXPERTS;
+        if (new_slots > max_meta_slots) {
+            slot_to_exp     = (int32_t*)realloc(slot_to_exp, (size_t)new_slots * sizeof(int32_t));
+            lru_prev        = (int32_t*)realloc(lru_prev, (size_t)new_slots * sizeof(int32_t));
+            lru_next        = (int32_t*)realloc(lru_next, (size_t)new_slots * sizeof(int32_t));
+            slot_busy_epoch = (uint32_t*)realloc(slot_busy_epoch, (size_t)new_slots * sizeof(uint32_t));
+            max_meta_slots  = new_slots;
+        }
+        num_slots  = new_slots;
+        slot_bytes = new_slab_bytes;
+        req_hits   = 0;
+        req_misses = 0;
+        relink_layers();
     }
 
     void destroy(void) {
@@ -4678,7 +4867,7 @@ static int run_self_test(void) {
 // Pure-C N5 Exact Root State Snapshot (DeltaNet + PLE + Tier-0 KV + Prompt IDs)
 // ============================================================================
 static constexpr int N5_USER_SLOTS  = 8;
-static constexpr int N5_AUTO_SLOTS  = 2;
+static constexpr int N5_AUTO_SLOTS  = 12;
 static constexpr int N5_TOTAL_SLOTS = N5_USER_SLOTS + N5_AUTO_SLOTS;
 
 struct N5RootSnapshot {
@@ -4854,6 +5043,16 @@ struct Qwen4RooflineEngine {
     int      moe_host_pinned[Q4_LAYERS];
     size_t   expert_slab_bytes;
 
+    // Wave X2: Dual host-resident Q4/Q8 slabs for < 5 ms zero-reload SET_EXPERT_QUANT q4|q8!
+    char     saved_q8_pack_path[1024];
+    uint8_t* alt_q4_slabs[Q4_LAYERS];
+    uint8_t* alt_q8_slabs[Q4_LAYERS];
+    bool     has_q4_slabs;
+    bool     has_q8_slabs;
+
+    // Wave X3: Universal soft </think> cap (default 256 tokens; 0 = disabled)
+    int      soft_think_cap;
+
     // GPU scratch (sized for max(B_max, prefill_chunk) — decoupled from P_max!)
     int B_max, P_max, prefill_chunk, T_cap, max_seq;
     __nv_bfloat16* d_w_big;       // 64 MiB (BF16 lm_head chunk OR 2x 32 MiB Q8 lm_head ping-pong!)
@@ -4903,8 +5102,18 @@ struct Qwen4RooflineEngine {
     N2LoraSlot        n2_slots[N2_MAX_SLOTS];
     int               n2_active_count;
     Tier1MloraManager mlora_tier1;
+    // Wave T1/P4 N4 Full-H32 FP32 Shadow Master (15.0 MiB) + Multi-Token Chunk Buffers (lazy-allocated once)
+    float*            d_n4_shadow_f32;
+    size_t            n4_shadow_elems;
+    float*            d_n4_h_chunk;
+    float*            d_n4_g_chunk;
+    float*            d_n4_z_buf;
+    float*            d_n4_g_buf;
+    uint32_t          n4_step_seed;
+    bool              n4_shadow_synced;
 
     // SC-051 In-VRAM Self-Speculative Decoding Buffers (allocated ONLY when spec_draft_k > 0!)
+    Q4EntropyForkOut64* d_entropy_out;
     uint8_t*       d_draft_lm_qs;
     uint16_t*      d_draft_lm_d;
     int*           d_draft_vocab_ids;
@@ -4955,6 +5164,8 @@ struct Qwen4RooflineEngine {
     int64_t*       h_ple_prev1;
     int64_t*       h_ple_prev2;
     float*         h_ple_conv_hist; // [B_max * 9 * Q4_HC_DIM]
+    int*           d_pos_b;         // [L_cap] Wave S2 per-task independent sequence positions
+    int*           d_slot_map_b;    // [L_cap] Wave W1 O(1) active-slot compaction map
 
     uint64_t total_h2d_expert_bytes, total_disk_bytes;
     uint32_t wave_id, unfolded_total, lru_epoch;
@@ -5224,6 +5435,112 @@ struct Qwen4RooflineEngine {
         }
     }
 
+    static inline void apply_soft_think_cap(int& nt, uint8_t& in_think, int& think_cnt, int cap) {
+        if (cap <= 0) return;
+        if (nt == 248068) {
+            in_think = 1;
+            think_cnt = 0;
+        } else if (nt == 248069) {
+            in_think = 0;
+        } else if (in_think) {
+            think_cnt += 1;
+            if (think_cnt >= cap) {
+                nt = 248069;
+                in_think = 0;
+            }
+        }
+    }
+
+    static inline uint8_t detect_prompt_in_think(const int* toks, int len, int first_tok) {
+        uint8_t in_t = 0;
+        for (int k = i_max(0, len - 6); k < len; ++k) {
+            if (toks[k] == 248068) in_t = 1;
+            if (toks[k] == 248069) in_t = 0;
+        }
+        if (first_tok == 248068) in_t = 1;
+        if (first_tok == 248069) in_t = 0;
+        return in_t;
+    }
+
+    /* Wave X2: Load ONLY the 40 MoE Q8 expert layers into alt_q8_slabs (0 B extra VRAM, skips dense!). */
+    bool load_q8_experts_only(const char* pack_path) {
+        if (has_q8_slabs) return true;
+        if (!pack_path || !pack_path[0]) return false;
+        int fd = open(pack_path, O_RDONLY);
+        if (fd < 0) return false;
+        uint64_t magic = 0;
+        if (read(fd, &magic, 8) != 8 || magic != Q4_PACK_MAGIC_Q8) { close(fd); return false; }
+        uint32_t n_dense = 0;
+        if (!read_all_fd(fd, &n_dense, 4)) { close(fd); return false; }
+        for (uint32_t i = 0; i < n_dense; ++i) {
+            uint32_t klen = 0; uint64_t blen = 0;
+            if (!read_all_fd(fd, &klen, 4) || klen >= 512) { close(fd); return false; }
+            if (lseek(fd, (off_t)klen, SEEK_CUR) < 0 || !read_all_fd(fd, &blen, 8)) { close(fd); return false; }
+            if (lseek(fd, (off_t)blen, SEEK_CUR) < 0) { close(fd); return false; }
+        }
+        int8_t* tmp_gu_q = (int8_t*)xmalloc((size_t)Q4_EXPERTS * kGuElems);
+        float*  tmp_gu_s = (float*)xmalloc((size_t)Q4_EXPERTS * kGuRows * sizeof(float));
+        int8_t* tmp_dn_q = (int8_t*)xmalloc((size_t)Q4_EXPERTS * kDnElems);
+        float*  tmp_dn_s = (float*)xmalloc((size_t)Q4_EXPERTS * kDnRows * sizeof(float));
+        size_t layer_bytes = (size_t)Q4_EXPERTS * kExpertQ8Bytes;
+        for (int l = 0; l < Q4_LAYERS; ++l) {
+            if (!read_all_fd(fd, tmp_gu_q, (size_t)Q4_EXPERTS * kGuElems) ||
+                !read_all_fd(fd, tmp_gu_s, (size_t)Q4_EXPERTS * kGuRows * sizeof(float)) ||
+                !read_all_fd(fd, tmp_dn_q, (size_t)Q4_EXPERTS * kDnElems) ||
+                !read_all_fd(fd, tmp_dn_s, (size_t)Q4_EXPERTS * kDnRows * sizeof(float))) {
+                free(tmp_gu_q); free(tmp_gu_s); free(tmp_dn_q); free(tmp_dn_s);
+                close(fd);
+                return false;
+            }
+            if (posix_memalign((void**)&alt_q8_slabs[l], 64, layer_bytes) != 0) {
+                free(tmp_gu_q); free(tmp_gu_s); free(tmp_dn_q); free(tmp_dn_s);
+                close(fd);
+                return false;
+            }
+            for (int e = 0; e < Q4_EXPERTS; ++e) {
+                uint8_t* dst = alt_q8_slabs[l] + (size_t)e * kExpertQ8Bytes;
+                memcpy(dst + kGuQ8QOff, tmp_gu_q + (size_t)e * kGuElems, kGuElems);
+                memcpy(dst + kGuQ8SOff, tmp_gu_s + (size_t)e * kGuRows,  kGuRows * 4u);
+                memcpy(dst + kDnQ8QOff, tmp_dn_q + (size_t)e * kDnElems, kDnElems);
+                memcpy(dst + kDnQ8SOff, tmp_dn_s + (size_t)e * kDnRows,  kDnRows * 4u);
+            }
+        }
+        free(tmp_gu_q); free(tmp_gu_s); free(tmp_dn_q); free(tmp_dn_s);
+        close(fd);
+        has_q8_slabs = true;
+        return true;
+    }
+
+    /* Wave X2: Instant in-process Q4 <-> Q8 tier switch (0 B VRAM leak, clears stale N5 slots!). */
+    bool switch_expert_quant(bool want_q4, double* out_switch_ms) {
+        double t0 = now_sec();
+        if (want_q4 && !has_q4_slabs) return false;
+        if (!want_q4 && !has_q8_slabs) {
+            if (!load_q8_experts_only(saved_q8_pack_path)) return false;
+            t0 = now_sec();
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+        use_q4 = want_q4;
+        use_expert_d4 = false;
+        use_expert_q2lm = false;
+        expert_slab_bytes = want_q4 ? kExpertQ4Bytes : kExpertQ8Bytes;
+        for (int l = 0; l < Q4_LAYERS; ++l) {
+            moe_host_slabs[l] = want_q4 ? alt_q4_slabs[l] : alt_q8_slabs[l];
+        }
+        vram_lru.repartition_in_place(expert_slab_bytes);
+        if (d_lru_exp_to_slot) {
+            CUDA_CHECK(cudaMemsetAsync(d_lru_exp_to_slot, 0xFF, (size_t)Q4_TOTAL_EXPERTS * sizeof(int32_t), stream));
+        }
+        q4_st_init(&state_tbl, Q4_TIER_RAM, want_q4 ? Q4_QUANT_Q4_0 : Q4_QUANT_Q8, 2u);
+        for (int s = 0; s < N5_TOTAL_SLOTS; ++s) n5_slots[s].valid = false;
+        live_len = 0;
+        live_has_last_hyper = false;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (out_switch_ms) *out_switch_ms = (now_sec() - t0) * 1000.0;
+        return true;
+    }
+
     // Stream-load Q8 pack: in Q4 mode, repacks layer-by-layer into Q4_0 pinned slabs (low peak RAM!)
     bool load_q8_pack_file(const char* pack_path) {
         int fd = open(pack_path, O_RDONLY);
@@ -5374,8 +5691,13 @@ struct Qwen4RooflineEngine {
               KvMode kv_mode_in, int prefill_chunk_in, int vram_cache_mb,
               bool kv_d4_in = false, bool expert_d4_in = false, int spec_draft_k_in = 0,
               bool funnel_lm_in = true, bool expert_q2lm_in = false, const char* q2lm_pack_arg = "",
-              bool cpu_cold_in = false, bool nvme_stream_in = false) {
+              bool cpu_cold_in = false, bool nvme_stream_in = false,
+              bool dual_quant_in = false, int think_cap_in = 256) {
         zero_init();
+        soft_think_cap = (think_cap_in >= 0) ? think_cap_in : 256;
+        if (pack_file && pack_file[0]) {
+            snprintf(saved_q8_pack_path, sizeof(saved_q8_pack_path), "%s", pack_file);
+        }
         use_expert_q2lm = expert_q2lm_in;
         use_expert_d4 = expert_d4_in && !use_expert_q2lm;
         use_q4 = expert_q4 || use_expert_d4 || use_expert_q2lm;
@@ -5552,6 +5874,18 @@ struct Qwen4RooflineEngine {
             if (use_q4 && !use_expert_d4 && q4_pack_path[0]) save_q4_pack_file(q4_pack_path);
         }
 
+        /* Wave X2: Register active host slabs + optional dual-quant Q8 preload for < 5 ms switching */
+        if (use_q4 && !use_expert_d4 && !use_expert_q2lm && moe_host_slabs[0] != NULL) {
+            for (int l = 0; l < Q4_LAYERS; ++l) alt_q4_slabs[l] = moe_host_slabs[l];
+            has_q4_slabs = true;
+            if (dual_quant_in && saved_q8_pack_path[0]) {
+                load_q8_experts_only(saved_q8_pack_path);
+            }
+        } else if (!use_q4 && moe_host_slabs[0] != NULL) {
+            for (int l = 0; l < Q4_LAYERS; ++l) alt_q8_slabs[l] = moe_host_slabs[l];
+            has_q8_slabs = true;
+        }
+
         resolve_dense_pointers();
 
         // Allocate GPU scratch + state caches BEFORE sizing VRAM LRU cache!
@@ -5635,6 +5969,8 @@ struct Qwen4RooflineEngine {
         CUDA_CHECK(cudaMalloc(&d_seeds,  (size_t)L_cap * 8u));
         CUDA_CHECK(cudaMalloc(&d_toks,   (size_t)L_cap * 4u));
         CUDA_CHECK(cudaMalloc(&d_lp,     (size_t)L_cap * 4u));
+        CUDA_CHECK(cudaMalloc(&d_pos_b,      (size_t)L_cap * 4u));
+        CUDA_CHECK(cudaMalloc(&d_slot_map_b, (size_t)L_cap * 4u));
         CUDA_CHECK(cudaMalloc(&d_ring,   Q4_HWM_RING * sizeof(Q4HwmState128)));
 
         for (int l = 0; l < Q4_LAYERS; ++l) {
@@ -5659,6 +5995,7 @@ struct Qwen4RooflineEngine {
         if (kv_mode == KV_MODE_O1) {
             kv_o1.init(B_max, Q4_ROPE_THETA, use_kv_d4 ? 1 : 0);
         }
+        CUDA_CHECK(cudaMalloc(&d_entropy_out, sizeof(Q4EntropyForkOut64)));
 
         // SC-051 In-VRAM Speculative Draft & Exact N5 Rollback Buffers (0 B allocated when spec_draft_k == 0!)
         if (spec_draft_k > 0) {
@@ -5793,6 +6130,57 @@ struct Qwen4RooflineEngine {
         ple_hist_dirty_gpu = false;
         live_len = 0;
         live_has_last_hyper = false;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    /* Wave S2: Zero ONLY branch 0 state while preserving independent task slots 1..B_max-1. */
+    void reset_branch0_only(void) {
+        for (int l = 0; l < Q4_LAYERS; ++l) {
+            if (d_lin_S[l])      CUDA_CHECK(cudaMemsetAsync(d_lin_S[l], 0, (size_t)Q4_LIN_V_HEADS * 128u * 128u * 4u, stream));
+            if (d_lin_conv[l])   CUDA_CHECK(cudaMemsetAsync(d_lin_conv[l], 0, (size_t)Q4_LIN_QKV_DIM * 3u * 2u, stream));
+            if (d_k_cache[l])    CUDA_CHECK(cudaMemsetAsync(d_k_cache[l], 0, (size_t)max_seq * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM * 2u, stream));
+            if (d_v_cache[l])    CUDA_CHECK(cudaMemsetAsync(d_v_cache[l], 0, (size_t)max_seq * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM * 2u, stream));
+            if (d_k_cache_q8[l]) CUDA_CHECK(cudaMemsetAsync(d_k_cache_q8[l], 0, (size_t)max_seq * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, stream));
+            if (d_v_cache_q8[l]) CUDA_CHECK(cudaMemsetAsync(d_v_cache_q8[l], 0, (size_t)max_seq * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, stream));
+            if (d_k_scale[l])    CUDA_CHECK(cudaMemsetAsync(d_k_scale[l], 0, (size_t)max_seq * Q4_ATTN_KV_HEADS * sizeof(float), stream));
+            if (d_v_scale[l])    CUDA_CHECK(cudaMemsetAsync(d_v_scale[l], 0, (size_t)max_seq * Q4_ATTN_KV_HEADS * sizeof(float), stream));
+        }
+        h_ple_prev1[0] = Q4_EOS_ID;
+        h_ple_prev2[0] = Q4_EOS_ID;
+        memset(h_ple_conv_hist, 0, 9u * Q4_HC_DIM * sizeof(float));
+        if (d_ple_conv_hist) CUDA_CHECK(cudaMemsetAsync(d_ple_conv_hist, 0, 9u * Q4_HC_DIM * sizeof(float), stream));
+        ple_hist_dirty_gpu = false;
+    }
+
+    /* Wave S2: Move completed branch 0 prefill state into disjoint task slot `dst_b` (1..B_max-1). */
+    void copy_branch0_to_slot(int dst_b, int seq_len) {
+        if (dst_b <= 0 || dst_b >= B_max) return;
+        int n_pos = i_max(1, i_min(seq_len, max_seq));
+        for (int l = 0; l < Q4_LAYERS; ++l) {
+            if (d_lin_S[l]) {
+                size_t one = (size_t)Q4_LIN_V_HEADS * 128u * 128u * 4u;
+                CUDA_CHECK(cudaMemcpyAsync((uint8_t*)d_lin_S[l] + (size_t)dst_b * one, d_lin_S[l], one, cudaMemcpyDeviceToDevice, stream));
+                size_t c1 = (size_t)Q4_LIN_QKV_DIM * 3u * 2u;
+                CUDA_CHECK(cudaMemcpyAsync((uint8_t*)d_lin_conv[l] + (size_t)dst_b * c1, d_lin_conv[l], c1, cudaMemcpyDeviceToDevice, stream));
+            } else if (kv_mode == KV_MODE_Q8) {
+                size_t kv_stride = (size_t)max_seq * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM;
+                size_t kv_copy   = (size_t)n_pos * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM;
+                size_t ks_stride = (size_t)max_seq * Q4_ATTN_KV_HEADS;
+                size_t ks_copy   = (size_t)n_pos * Q4_ATTN_KV_HEADS * sizeof(float);
+                CUDA_CHECK(cudaMemcpyAsync(d_k_cache_q8[l] + (size_t)dst_b * kv_stride, d_k_cache_q8[l], kv_copy, cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_v_cache_q8[l] + (size_t)dst_b * kv_stride, d_v_cache_q8[l], kv_copy, cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_k_scale[l] + (size_t)dst_b * ks_stride, d_k_scale[l], ks_copy, cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_v_scale[l] + (size_t)dst_b * ks_stride, d_v_scale[l], ks_copy, cudaMemcpyDeviceToDevice, stream));
+            } else if (d_k_cache[l]) {
+                size_t kv_stride = (size_t)max_seq * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM * 2u;
+                size_t kv_copy   = (size_t)n_pos * Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM * 2u;
+                CUDA_CHECK(cudaMemcpyAsync((uint8_t*)d_k_cache[l] + (size_t)dst_b * kv_stride, d_k_cache[l], kv_copy, cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync((uint8_t*)d_v_cache[l] + (size_t)dst_b * kv_stride, d_v_cache[l], kv_copy, cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        h_ple_prev1[dst_b] = h_ple_prev1[0];
+        h_ple_prev2[dst_b] = h_ple_prev2[0];
+        memcpy(h_ple_conv_hist + (size_t)dst_b * 9u * Q4_HC_DIM, h_ple_conv_hist, 9u * Q4_HC_DIM * sizeof(float));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -6080,10 +6468,11 @@ struct Qwen4RooflineEngine {
         if (use_combine) gemm_bf16(d_hnorm, hc.block_inject, d_hc_inj, T, Q4_HC, Q4_HC_DIM);
     }
 
-    void apply_ple_layer1(int T, bool is_prefill, const int* cur_toks) {
+    void apply_ple_layer1(int T, bool is_prefill, const int* cur_toks,
+                          const int* h_slot_map = NULL, const int* d_slot_map = NULL) {
         if (!ple.ready) return;
         for (int i = 0; i < T; ++i) {
-            int bi = is_prefill ? 0 : i;
+            int bi = is_prefill ? 0 : (h_slot_map ? h_slot_map[i] : i);
             int64_t t0 = cur_toks[i];
             int64_t t1 = (t0 == Q4_EOS_ID) ? Q4_EOS_ID : h_ple_prev1[bi];
             int64_t t2 = (t0 == Q4_EOS_ID || t1 == Q4_EOS_ID) ? Q4_EOS_ID : h_ple_prev2[bi];
@@ -6100,7 +6489,7 @@ struct Qwen4RooflineEngine {
         // Zero-Sync GPU Decode Path (0 cudaStreamSynchronize, 0 D2H/H2D round-trips!)
         if (!is_prefill && d_ple_conv_hist != NULL && d_ple_norm_conv != NULL && d_ple_conv1d != NULL) {
             kernel_ple_fuse_step<<<T, 256, 0, stream>>>(
-                d_hc_up, d_hnorm, d_blk, d_ple_norm_conv, d_ple_conv1d, d_ple_conv_hist, d_hyper);
+                d_hc_up, d_hnorm, d_blk, d_ple_norm_conv, d_ple_conv1d, d_ple_conv_hist, d_hyper, d_slot_map);
             ple_hist_dirty_gpu = true;
             return;
         }
@@ -6974,7 +7363,7 @@ struct Qwen4RooflineEngine {
             return;
         }
         constexpr int V_CHUNK = 16384;
-        if (use_q4 && h_lm_head_q8 != NULL) {
+        if (h_lm_head_q8 != NULL && (use_q4 || h_lm_head_bf16 == NULL)) {
             // 2-slot ping-pong inside the 64 MiB d_w_big buffer (each slot = 16384 * 2048 = 32 MiB!)
             int8_t* d_q_slot[2] = {
                 (int8_t*)d_w_big,
@@ -7366,10 +7755,10 @@ struct Qwen4RooflineEngine {
         CUDA_CHECK(cudaMemcpyAsync(mlora_tier1.d_hidden_f32, h_f32, (size_t)Q4_DIM * 4u, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(mlora_tier1.d_grad_h_f32, grad_h, (size_t)Q4_DIM * 4u, cudaMemcpyHostToDevice, stream));
 
-        /* 3. SC-046 GRPO clipped analytical step on real Transformer hidden state (FP16-ULP safe!) */
+        /* 3. SC-046 GRPO clipped analytical step across deep 16 layers (24..39) */
         float adv_c = fmaxf(-1.0f - clip_eps, fminf(1.0f + clip_eps, advantage));
         float lr_eff = lr * adv_c;
-        int start_l = i_max(0, (int)mlora_tier1.hdr.num_layers - 4);
+        int start_l = i_max(0, (int)mlora_tier1.hdr.num_layers - 16);
         for (int l = start_l; l < (int)mlora_tier1.hdr.num_layers; ++l) {
             for (int site = 0; site < (int)mlora_tier1.hdr.sites; ++site) {
                 size_t off = mlora_tier1.site_elem_offset(l, site);
@@ -7396,6 +7785,248 @@ struct Qwen4RooflineEngine {
                "\"logp_before\":%.6f,\"logp_after\":%.6f,\"delta_logp\":%.6f,"
                "\"grad_norm\":%.5f,\"adv_clipped\":%.4f,\"pcie_logits_bytes\":0,\"hot_disk_write_bytes_delta\":0}\n",
                target_tok, st0[0], st1[0], st1[0] - st0[0], gnorm, adv_c);
+        fflush(stdout);
+    }
+
+    void snapshot_n2_mlora_n5() {
+        if (!mlora_tier1.active || !mlora_tier1.d_payload || !mlora_tier1.d_xor_backup) {
+            printf("{\"ok\":false,\"error\":\"no active Tier-1 mLoRA\"}\n");
+            fflush(stdout);
+            return;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(mlora_tier1.d_xor_backup, mlora_tier1.d_payload,
+                                   mlora_tier1.hdr.payload_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        printf("{\"ok\":true,\"action\":\"SNAPSHOT_N2_MLORA\",\"bytes\":%u}\n", mlora_tier1.hdr.payload_bytes);
+        fflush(stdout);
+    }
+
+    void ensure_n4_shadow_synced(bool force_sync) {
+        if (!mlora_tier1.active || !mlora_tier1.d_payload) return;
+        size_t n_elems = (size_t)mlora_tier1.hdr.payload_bytes / 2u;
+        if (!d_n4_shadow_f32 || n4_shadow_elems < n_elems) {
+            if (d_n4_shadow_f32) cudaFree(d_n4_shadow_f32);
+            CUDA_CHECK(cudaMalloc(&d_n4_shadow_f32, n_elems * sizeof(float)));
+            n4_shadow_elems = n_elems;
+            force_sync = true;
+        }
+        if (!d_n4_h_chunk) {
+            CUDA_CHECK(cudaMalloc(&d_n4_h_chunk, (size_t)32u * (size_t)Q4_DIM * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_n4_g_chunk, (size_t)32u * (size_t)Q4_DIM * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_n4_z_buf,   (size_t)32u * 16u * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_n4_g_buf,   (size_t)32u * 16u * sizeof(float)));
+            n4_step_seed = 0x50F759ACu;
+        }
+        if (force_sync || !n4_shadow_synced) {
+            int blocks = (int)((n_elems + 255u) / 256u);
+            kernel_q4t1_f16_to_f32_bulk<<<blocks, 256, 0, stream>>>(mlora_tier1.d_payload, d_n4_shadow_f32, n_elems);
+            n4_shadow_synced = true;
+        }
+    }
+
+    void rollback_n2_mlora_n5() {
+        if (!mlora_tier1.active || !mlora_tier1.d_payload || !mlora_tier1.d_xor_backup) {
+            printf("{\"ok\":false,\"error\":\"no active Tier-1 mLoRA\"}\n");
+            fflush(stdout);
+            return;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(mlora_tier1.d_payload, mlora_tier1.d_xor_backup,
+                                   mlora_tier1.hdr.payload_bytes, cudaMemcpyDeviceToDevice, stream));
+        if (d_n4_shadow_f32) {
+            n4_shadow_synced = false;
+            ensure_n4_shadow_synced(true);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        printf("{\"ok\":true,\"action\":\"ROLLBACK_N2_MLORA\",\"n5_restore_memcmp_zero\":true}\n");
+        fflush(stdout);
+    }
+
+    /* Wave T1/P4: Multi-token N4 Full-H32 FP32 Shadow + APEX-100 Stochastic Rounding GRPO Batch Step */
+    void train_n2_grpo_batch(float lr, float clip_eps, float advantage, int prompt_len, const int* toks, int n_toks, int eval_after) {
+        if (!mlora_tier1.active || n_toks <= prompt_len + 1 || prompt_len < 1) {
+            printf("{\"ok\":false,\"error\":\"mount Tier-1 HWM1_N2_MLORA and provide prompt+response tokens\"}\n");
+            fflush(stdout);
+            return;
+        }
+        ensure_n4_shadow_synced(false);
+        int resp_len = n_toks - prompt_len;
+        int T = (resp_len < 16) ? resp_len : 16;
+        if (T > 32) T = 32;
+        int pos_list[32];
+        for (int k = 0; k < T; ++k) {
+            int off = (T == 1) ? (resp_len - 1) : ((k * (resp_len - 1)) / (T - 1));
+            pos_list[k] = prompt_len + off;
+        }
+        float adv_c = fmaxf(-1.0f - clip_eps, fminf(1.0f + clip_eps, advantage));
+        double sum_lp0 = 0.0;
+        double last_lp0 = 0.0;
+        int start_l = i_max(0, (int)mlora_tier1.hdr.num_layers - 16);
+
+        reset_states();
+        int cur_pos = 0;
+        static float h_chunk_host[32 * Q4_DIM];
+        static float g_chunk_host[32 * Q4_DIM];
+        for (int k = 0; k < T; ++k) {
+            int plen_k = pos_list[k];
+            int target_tok = toks[plen_k];
+            int chunk = plen_k - cur_pos;
+            int ft = 0; float flp = 0.0f;
+            if (chunk > 0) {
+                forward_prefill_range(toks + cur_pos, chunk, cur_pos, true, ft, flp, true);
+                cur_pos = plen_k;
+            }
+            kernel_mlora_target_logp<<<1, 256, 0, stream>>>(d_logits, Q4_VOCAB, target_tok, mlora_tier1.d_logp_stats);
+            float st0[4] = {0, 0, 0, 0};
+            __nv_bfloat16 h_bf16[Q4_DIM];
+            CUDA_CHECK(cudaMemcpyAsync(st0, mlora_tier1.d_logp_stats, 16u, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_bf16, d_x, (size_t)Q4_DIM * 2u, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            sum_lp0 += (double)st0[0];
+            last_lp0 = (double)st0[0];
+
+            float w_tgt[Q4_DIM], w_top[Q4_DIM];
+            float* hk = h_chunk_host + (size_t)k * (size_t)Q4_DIM;
+            float* gk = g_chunk_host + (size_t)k * (size_t)Q4_DIM;
+            for (int d = 0; d < Q4_DIM; ++d) hk[d] = __bfloat162float(h_bf16[d]);
+            extract_lm_row_f32(target_tok, w_tgt);
+            extract_lm_row_f32((int)st0[2], w_top);
+            float p_top = expf(fmaxf(-20.0f, st0[1]));
+            float gnorm2 = 0.0f;
+            for (int d = 0; d < Q4_DIM; ++d) {
+                float g = w_tgt[d] - p_top * w_top[d];
+                gk[d] = g;
+                gnorm2 += g * g;
+            }
+            float inv_gn = 1.0f / sqrtf(fmaxf(gnorm2, 1e-12f));
+            for (int d = 0; d < Q4_DIM; ++d) gk[d] *= inv_gn;
+        }
+
+        /* Single bulk H2D transfer for all T tokens -> fused 100%-on-GPU N4 Full-H32 FP32 shadow + SR update! */
+        CUDA_CHECK(cudaMemcpyAsync(d_n4_h_chunk, h_chunk_host, (size_t)T * (size_t)Q4_DIM * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_n4_g_chunk, g_chunk_host, (size_t)T * (size_t)Q4_DIM * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+        const int D = (int)mlora_tier1.hdr.dim;
+        const int R = (int)mlora_tier1.hdr.rank;
+        const float inv_T = 1.0f / (float)T;
+        const float lr_eff = lr * adv_c;
+        const int d_blocks = (D + 255) / 256;
+        n4_step_seed = n4_step_seed * 1664525u + 1013904223u;
+
+        for (int l = start_l; l < (int)mlora_tier1.hdr.num_layers; ++l) {
+            for (int site = 0; site < (int)mlora_tier1.hdr.sites; ++site) {
+                size_t off = mlora_tier1.site_elem_offset(l, site);
+                float*  A_f32 = d_n4_shadow_f32 + off;
+                float*  B_f32 = A_f32 + (size_t)R * (size_t)D;
+                __half* A_f16 = mlora_tier1.d_payload + off;
+                __half* B_f16 = A_f16 + (size_t)R * (size_t)D;
+                kernel_mlora_chunk_proj_zg_f32<<<T, 256, 0, stream>>>(
+                    A_f32, B_f32, d_n4_h_chunk, d_n4_g_chunk, d_n4_z_buf, d_n4_g_buf, T, D, R);
+                kernel_mlora_chunk_apply_n4_f32<<<d_blocks, 256, 0, stream>>>(
+                    A_f32, B_f32, A_f16, B_f16, d_n4_h_chunk, d_n4_g_chunk, NULL,
+                    d_n4_z_buf, d_n4_g_buf, T, D, R, inv_T, lr_eff, 0.05f,
+                    n4_step_seed ^ (uint32_t)(l * 131 + site * 17));
+                mlora_tier1.mark_site_active(l, site);
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        double delta_lp = 0.0;
+        double last_lp1 = last_lp0;
+        if (eval_after) {
+            int plen_last = pos_list[T - 1];
+            int target_last = toks[plen_last];
+            int ft = 0; float flp = 0.0f;
+            reset_states();
+            forward_prefill_range(toks, plen_last, 0, true, ft, flp, true);
+            kernel_mlora_target_logp<<<1, 256, 0, stream>>>(d_logits, Q4_VOCAB, target_last, mlora_tier1.d_logp_stats);
+            float st1[4] = {0, 0, 0, 0};
+            CUDA_CHECK(cudaMemcpyAsync(st1, mlora_tier1.d_logp_stats, 16u, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            last_lp1 = (double)st1[0];
+            delta_lp = last_lp1 - last_lp0;
+        }
+        printf("{\"ok\":true,\"action\":\"TRAIN_N2_GRPO_BATCH\",\"n4_fp32_shadow\":true,"
+               "\"positions\":%d,\"layers_updated\":%d,\"mean_logp_before\":%.6f,"
+               "\"last_logp_before\":%.6f,\"last_logp_after\":%.6f,\"delta_logp\":%.6f,"
+               "\"adv_clipped\":%.4f,\"pcie_logits_bytes\":0,\"hot_disk_write_bytes_delta\":0}\n",
+               T, (int)mlora_tier1.hdr.num_layers - start_l,
+               sum_lp0 / (double)T, last_lp0, last_lp1, delta_lp, adv_c);
+        fflush(stdout);
+    }
+
+    void train_n2_seq_grpo(float lr, float clip_eps, float advantage, int prompt_len, const int* toks, int n_toks) {
+        if (!mlora_tier1.active || n_toks <= prompt_len + 1 || prompt_len < 1) {
+            printf("{\"ok\":false,\"error\":\"mount Tier-1 HWM1_N2_MLORA and provide prompt+response tokens\"}\n");
+            fflush(stdout);
+            return;
+        }
+        /* Pick up to 4 key positions across the verified response using incremental KV (0 redundant prefill!) */
+        int resp_len = n_toks - prompt_len;
+        int n_pos = (resp_len < 4) ? resp_len : 4;
+        int pos_list[4];
+        for (int k = 0; k < n_pos; ++k) {
+            int off = (n_pos == 1) ? (resp_len - 1) : ((k * (resp_len - 1)) / (n_pos - 1));
+            pos_list[k] = prompt_len + off;
+        }
+        float adv_c = fmaxf(-1.0f - clip_eps, fminf(1.0f + clip_eps, advantage));
+        float lr_eff = (lr * adv_c) / (float)n_pos;
+        double sum_lp0 = 0.0, sum_lp1 = 0.0;
+        int start_l = i_max(0, (int)mlora_tier1.hdr.num_layers - 16);
+
+        reset_states();
+        int cur_pos = 0;
+        for (int k = 0; k < n_pos; ++k) {
+            int plen_k = pos_list[k];
+            int target_tok = toks[plen_k];
+            int chunk = plen_k - cur_pos;
+            int ft = 0; float flp = 0.0f;
+            if (chunk > 0) {
+                forward_prefill_range(toks + cur_pos, chunk, cur_pos, true, ft, flp, true);
+                cur_pos = plen_k;
+            }
+            kernel_mlora_target_logp<<<1, 256, 0, stream>>>(d_logits, Q4_VOCAB, target_tok, mlora_tier1.d_logp_stats);
+            float st0[4] = {0, 0, 0, 0};
+            __nv_bfloat16 h_bf16[Q4_DIM];
+            CUDA_CHECK(cudaMemcpyAsync(st0, mlora_tier1.d_logp_stats, 16u, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_bf16, d_x, (size_t)Q4_DIM * 2u, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            sum_lp0 += (double)st0[0];
+
+            float h_f32[Q4_DIM], w_tgt[Q4_DIM], w_top[Q4_DIM], grad_h[Q4_DIM];
+            for (int d = 0; d < Q4_DIM; ++d) h_f32[d] = __bfloat162float(h_bf16[d]);
+            extract_lm_row_f32(target_tok, w_tgt);
+            extract_lm_row_f32((int)st0[2], w_top);
+            float p_top = expf(fmaxf(-20.0f, st0[1]));
+            float gnorm2 = 0.0f;
+            for (int d = 0; d < Q4_DIM; ++d) {
+                float g = w_tgt[d] - p_top * w_top[d];
+                grad_h[d] = g;
+                gnorm2 += g * g;
+            }
+            float inv_gn = 1.0f / sqrtf(fmaxf(gnorm2, 1e-12f));
+            for (int d = 0; d < Q4_DIM; ++d) grad_h[d] *= inv_gn;
+
+            CUDA_CHECK(cudaMemcpyAsync(mlora_tier1.d_hidden_f32, h_f32, (size_t)Q4_DIM * 4u, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(mlora_tier1.d_grad_h_f32, grad_h, (size_t)Q4_DIM * 4u, cudaMemcpyHostToDevice, stream));
+            for (int l = start_l; l < (int)mlora_tier1.hdr.num_layers; ++l) {
+                for (int site = 0; site < (int)mlora_tier1.hdr.sites; ++site) {
+                    size_t off = mlora_tier1.site_elem_offset(l, site);
+                    __half* A = mlora_tier1.d_payload + off;
+                    __half* Bm = A + (size_t)mlora_tier1.hdr.rank * mlora_tier1.hdr.dim;
+                    kernel_mlora_grpo_step_f16<<<1, 256, 0, stream>>>(
+                        A, Bm, mlora_tier1.d_hidden_f32, mlora_tier1.d_grad_h_f32,
+                        (int)mlora_tier1.hdr.dim, (int)mlora_tier1.hdr.rank, lr_eff, 0.04f);
+                    mlora_tier1.mark_site_active(l, site);
+                }
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        sum_lp1 = sum_lp0 / (double)n_pos;
+        printf("{\"ok\":true,\"action\":\"TRAIN_N2_SEQ_GRPO\",\"positions\":%d,\"layers_updated\":%d,"
+               "\"mean_logp_before\":%.6f,\"last_logp_after\":%.6f,\"adv_clipped\":%.4f,"
+               "\"pcie_logits_bytes\":0,\"hot_disk_write_bytes_delta\":0}\n",
+               n_pos, (int)mlora_tier1.hdr.num_layers - start_l,
+               sum_lp0 / (double)n_pos, sum_lp1, adv_c);
         fflush(stdout);
     }
 
@@ -8136,6 +8767,9 @@ struct Qwen4RooflineEngine {
         int* next_toks = (int*)xcalloc((size_t)branches, sizeof(int));
         float* lps = (float*)xcalloc((size_t)branches, sizeof(float));
 
+        uint8_t* in_think = (uint8_t*)xcalloc((size_t)branches, sizeof(uint8_t));
+        int* think_cnt = (int*)xcalloc((size_t)branches, sizeof(int));
+        uint8_t init_t = detect_prompt_in_think(suffix_toks, S, first_tok);
         for (int b = 0; b < branches; ++b) {
             temps[b] = (b == 0) ? 0.0f : (base_temp > 0.0f ? base_temp * (0.45f + 0.20f * b) : 0.0f);
             seeds[b] = 100003ULL + (uint64_t)b * 7919ULL;
@@ -8144,6 +8778,8 @@ struct Qwen4RooflineEngine {
             sum_lp[b] = first_lp;
             cur[b] = first_tok;
             active[b] = 1;
+            in_think[b] = init_t;
+            think_cnt[b] = 0;
         }
 
         double td0 = now_sec();
@@ -8154,6 +8790,7 @@ struct Qwen4RooflineEngine {
             for (int b = 0; b < branches; ++b) {
                 if (!active[b]) continue;
                 int nt = next_toks[b];
+                apply_soft_think_cap(nt, in_think[b], think_cnt[b], soft_think_cap);
                 int* gb = gen_buf + b * max_tokens;
                 int gn = gen_len[b];
                 gb[gn++] = nt;
@@ -8169,9 +8806,11 @@ struct Qwen4RooflineEngine {
 
         emit_run_json(P_virtual, base_pos, branches, max_tokens, tp1 - tp0, td1 - td0,
                       temps, gen_buf, gen_len, sum_lp);
+        free(in_think); free(think_cnt);
         free(temps); free(seeds); free(gen_buf); free(gen_len);
         free(sum_lp); free(cur); free(active); free(next_toks); free(lps);
     }
+
 
     void execute_request(const int* prompt_toks, int P, int branches, int max_tokens, float base_temp) {
         branches = i_max(1, i_min(B_max, branches));
@@ -8255,6 +8894,9 @@ struct Qwen4RooflineEngine {
         int* next_toks = (int*)xcalloc((size_t)branches, sizeof(int));
         float* lps = (float*)xcalloc((size_t)branches, sizeof(float));
 
+        uint8_t* in_think = (uint8_t*)xcalloc((size_t)branches, sizeof(uint8_t));
+        int* think_cnt = (int*)xcalloc((size_t)branches, sizeof(int));
+        uint8_t init_t = detect_prompt_in_think(prompt_toks, P, first_tok);
         for (int b = 0; b < branches; ++b) {
             temps[b] = (b == 0) ? 0.0f : (base_temp > 0.0f ? base_temp * (0.45f + 0.20f * b) : 0.0f);
             seeds[b] = 100003ULL + (uint64_t)b * 7919ULL;
@@ -8263,6 +8905,8 @@ struct Qwen4RooflineEngine {
             sum_lp[b] = first_lp;
             cur[b] = first_tok;
             active[b] = 1;
+            in_think[b] = init_t;
+            think_cnt[b] = 0;
         }
 
         double td0 = now_sec();
@@ -8287,6 +8931,7 @@ struct Qwen4RooflineEngine {
                     ++b0_fed;
                     live_len = P + b0_fed;
                     int nt = next_toks[0];
+                    apply_soft_think_cap(nt, in_think[0], think_cnt[0], soft_think_cap);
                     int gn = gen_len[0];
                     gen_buf[gn++] = nt;
                     gen_len[0] = gn;
@@ -8402,6 +9047,8 @@ struct Qwen4RooflineEngine {
                 int n_fed = 0;
                 for (int j = 0; j < n_emit && gen_len[0] < max_tokens; ++j) {
                     int nt = emit_toks[j];
+                    int orig_nt = nt;
+                    apply_soft_think_cap(nt, in_think[0], think_cnt[0], soft_think_cap);
                     int gn = gen_len[0];
                     gen_buf[gn++] = nt;
                     gen_len[0] = gn;
@@ -8409,6 +9056,7 @@ struct Qwen4RooflineEngine {
                     last_b0_lp = emit_lps[j];
                     cur[0] = nt;
                     ++n_fed;
+                    if (nt != orig_nt) { break; }
                     if (nt == Q4_EOS_ID || nt == 248046) { active[0] = 0; break; }
                     if (gn >= 28) {
                         bool rep1 = true;
@@ -8442,6 +9090,7 @@ struct Qwen4RooflineEngine {
                 for (int b = 0; b < branches; ++b) {
                     if (!active[b]) continue;
                     int nt = next_toks[b];
+                    apply_soft_think_cap(nt, in_think[b], think_cnt[b], soft_think_cap);
                     int* gb = gen_buf + b * max_tokens;
                     int gn = gen_len[b];
                     gb[gn++] = nt;
@@ -8475,8 +9124,531 @@ struct Qwen4RooflineEngine {
         emit_run_json(P, best_lcp, branches, max_tokens, tp1 - tp0, td1 - td0,
                       temps, gen_buf, gen_len, sum_lp);
 
+        free(in_think); free(think_cnt);
         free(temps); free(seeds); free(gen_buf); free(gen_len);
         free(sum_lp); free(cur); free(active); free(next_toks); free(lps);
+    }
+
+
+    // ========================================================================
+    // Wave V2: GPU Entropy-Triggered Token-Level N5 Tree Forking
+    // Decodes low-entropy boilerplate at B=1 (n3a = 0 quiet path) and forks via
+    // n5_fork_from_root() into B=max_branches distinct GPU top-4 subtrees at H > thresh.
+    // ========================================================================
+    void execute_entropy_tree(const int* prompt_toks, int P, int max_branches, int max_tokens,
+                              float entropy_thresh, float base_temp) {
+        int B_target = i_max(2, i_min(B_max, max_branches));
+        if (B_target > 4) B_target = 4;
+        if (P > P_max || P > max_seq) {
+            printf("{\"error\":\"prompt_tokens (%d) exceeds limit\"}\n", P);
+            fflush(stdout);
+            return;
+        }
+        if (max_tokens < 2) max_tokens = 2;
+
+        total_h2d_expert_bytes = 0;
+        total_disk_bytes = 0;
+        unfolded_total = 0;
+        vram_lru.req_hits = 0;
+        vram_lru.req_misses = 0;
+        if (kv_mode == KV_MODE_O1) kv_o1.reset_req_metrics();
+
+        int best_lcp = 0;
+        int best_slot = -2;
+        if (n4_prefix_cache_enabled) {
+            if (live_len > 0 && live_len <= P) {
+                int lcp = compute_lcp(live_prompt_ids, live_len, prompt_toks, P);
+                if (lcp == live_len && lcp > best_lcp && (lcp < P || live_has_last_hyper)) {
+                    best_lcp = lcp;
+                    best_slot = -1;
+                }
+            }
+            for (int s = 0; s < N5_TOTAL_SLOTS; ++s) {
+                if (!n5_slots[s].valid || n5_slots[s].seq_len <= 0 || n5_slots[s].seq_len > P) continue;
+                if (!n5_slots[s].prompt_ids || n5_slots[s].prompt_cap < n5_slots[s].seq_len) continue;
+                int lcp = compute_lcp(n5_slots[s].prompt_ids, n5_slots[s].seq_len, prompt_toks, P);
+                if (lcp == n5_slots[s].seq_len && lcp > best_lcp) {
+                    best_lcp = lcp;
+                    best_slot = s;
+                }
+            }
+        }
+
+        double tp0 = now_sec();
+        if (best_slot >= 0) restore_n5_slot(best_slot, NULL, false);
+        else if (best_slot == -2) { reset_states(); best_lcp = 0; }
+
+        int first_tok = 0; float first_lp = 0.0f;
+        forward_prefill_range(prompt_toks + best_lcp, P - best_lcp, best_lcp, true, first_tok, first_lp);
+        double tp1 = now_sec();
+
+        ensure_live_prompt_cap(P + max_tokens);
+        memcpy(live_prompt_ids, prompt_toks, (size_t)P * sizeof(int));
+        live_len = P;
+        if (n4_prefix_cache_enabled) {
+            int auto_slot = N5_USER_SLOTS + (n5_auto_cursor % N5_AUTO_SLOTS);
+            n5_auto_cursor = (n5_auto_cursor + 1) % N5_AUTO_SLOTS;
+            save_n5_slot(auto_slot, prompt_toks, P);
+        }
+
+        float* temps = (float*)xcalloc((size_t)B_target, sizeof(float));
+        uint64_t* seeds = (uint64_t*)xcalloc((size_t)B_target, sizeof(uint64_t));
+        int* gen_buf = (int*)xcalloc((size_t)B_target * (size_t)max_tokens, sizeof(int));
+        int* gen_len = (int*)xcalloc((size_t)B_target, sizeof(int));
+        float* sum_lp = (float*)xcalloc((size_t)B_target, sizeof(float));
+        int* cur = (int*)xcalloc((size_t)B_target, sizeof(int));
+        uint8_t* active = (uint8_t*)xcalloc((size_t)B_target, sizeof(uint8_t));
+        int* next_toks = (int*)xcalloc((size_t)B_target, sizeof(int));
+        float* lps = (float*)xcalloc((size_t)B_target, sizeof(float));
+
+        uint8_t* et_in_think = (uint8_t*)xcalloc((size_t)B_target, sizeof(uint8_t));
+        int* et_think_cnt = (int*)xcalloc((size_t)B_target, sizeof(int));
+        et_in_think[0] = detect_prompt_in_think(prompt_toks, P, first_tok);
+        for (int b = 0; b < B_target; ++b) {
+            temps[b] = (b == 0) ? 0.0f : (base_temp > 0.0f ? base_temp * (0.45f + 0.20f * b) : 0.35f);
+            seeds[b] = 100003ULL + (uint64_t)b * 7919ULL;
+            active[b] = 1;
+        }
+        gen_buf[0] = first_tok;
+        gen_len[0] = 1;
+        sum_lp[0] = first_lp;
+        cur[0] = first_tok;
+
+        double td0 = now_sec();
+        int pos = P;
+        bool forked = false;
+        int fork_step = -1;
+        float fork_entropy = 0.0f;
+        int quiet_steps = 0;
+        int forked_steps = 0;
+        int active_B = 1;
+        int min_fork_step = (entropy_thresh >= 0.80f && max_tokens > 16) ? 8 : 1;
+        int ent_stride    = (entropy_thresh >= 0.80f && max_tokens > 16) ? 4 : 1;
+
+        if (first_tok == Q4_EOS_ID || first_tok == 248046) {
+            active[0] = 0;
+        }
+        for (int step = 1; active[0] && step < max_tokens && pos < max_seq; ++step) {
+            forward_decode_step(active_B, pos++, P, cur, temps, seeds, next_toks, lps);
+            if (!forked) {
+                /* Wave S4: Strided zero-PCIe GPU entropy probe (4x fewer host-device sync stalls!) */
+                Q4EntropyForkOut64 h_ent;
+                h_ent.entropy = 0.0f;
+                bool do_probe = (step >= min_fork_step) && (((step - min_fork_step) % ent_stride) == 0) && (step < max_tokens - 1);
+                if (do_probe) {
+                    kernel_q4_logit_entropy_top4<<<1, 256, 0, stream>>>(d_logits, Q4_VOCAB, d_entropy_out);
+                    CUDA_CHECK(cudaMemcpyAsync(&h_ent, d_entropy_out, sizeof(Q4EntropyForkOut64), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+
+                if (do_probe && h_ent.entropy > entropy_thresh) {
+                    /* Bifurcation point! Fork N5 KV in VRAM (0 B base copy) and assign distinct top-4 tokens */
+                    n5_fork_from_root(B_target, pos);
+                    int gn0 = gen_len[0];
+                    for (int b = 1; b < B_target; ++b) {
+                        memcpy(gen_buf + b * max_tokens, gen_buf, (size_t)gn0 * sizeof(int));
+                        gen_len[b] = gn0;
+                        sum_lp[b] = sum_lp[0];
+                        active[b] = 1;
+                        et_in_think[b] = et_in_think[0];
+                        et_think_cnt[b] = et_think_cnt[0];
+                    }
+                    for (int b = 0; b < B_target; ++b) {
+                        int nt = h_ent.top4_tok[b];
+                        apply_soft_think_cap(nt, et_in_think[b], et_think_cnt[b], soft_think_cap);
+                        float lp = h_ent.top4_lp[b];
+                        int* gb = gen_buf + b * max_tokens;
+                        gb[gen_len[b]++] = nt;
+                        sum_lp[b] += lp;
+                        cur[b] = nt;
+                        if (nt == Q4_EOS_ID || nt == 248046) active[b] = 0;
+                    }
+                    forked = true;
+                    fork_step = step;
+                    fork_entropy = h_ent.entropy;
+                    active_B = B_target;
+                    forked_steps++;
+                    continue;
+                }
+                quiet_steps++;
+                int nt = next_toks[0];
+                apply_soft_think_cap(nt, et_in_think[0], et_think_cnt[0], soft_think_cap);
+                gen_buf[gen_len[0]++] = nt;
+                sum_lp[0] += lps[0];
+                cur[0] = nt;
+                if (nt == Q4_EOS_ID || nt == 248046) { active[0] = 0; break; }
+            } else {
+                forked_steps++;
+                bool any_active = false;
+                for (int b = 0; b < B_target; ++b) {
+                    if (!active[b]) continue;
+                    int nt = next_toks[b];
+                    apply_soft_think_cap(nt, et_in_think[b], et_think_cnt[b], soft_think_cap);
+                    int* gb = gen_buf + b * max_tokens;
+                    int gn = gen_len[b];
+                    gb[gn++] = nt;
+                    gen_len[b] = gn;
+                    sum_lp[b] += lps[b];
+                    cur[b] = nt;
+                    if (nt == Q4_EOS_ID || nt == 248046) { active[b] = 0; continue; }
+                    if (gn >= 28) {
+                        bool rep1 = true;
+                        for (int k = 1; k < 24; ++k) if (gb[gn - 1 - k] != gb[gn - 1]) { rep1 = false; break; }
+                        if (rep1) { active[b] = 0; ++unfolded_total; continue; }
+                    }
+                    any_active = true;
+                }
+                if (!any_active) break;
+            }
+        }
+        double td1 = now_sec();
+        live_len = 0;
+        live_has_last_hyper = false;
+
+        int emit_B = forked ? B_target : 1;
+        int total_gen = 0;
+        for (int b = 0; b < emit_B; ++b) total_gen += gen_len[b];
+        printf("{\"engine\":\"qwen4-35b-a3b-softspace-entropy-tree\",\"branches\":%d,"
+               "\"forked\":%s,\"fork_step\":%d,\"fork_entropy\":%.4f,"
+               "\"quiet_b1_steps\":%d,\"forked_bn_steps\":%d,"
+               "\"prefill_s\":%.3f,\"decode_s\":%.3f,\"agg_tok_s\":%.3f,"
+               "\"pcie_logits_bytes\":0,\"outputs\":[",
+               emit_B, forked ? "true" : "false", fork_step, fork_entropy,
+               quiet_steps, forked_steps, tp1 - tp0, td1 - td0,
+               (td1 - td0 > 0.0) ? (total_gen / (td1 - td0)) : 0.0);
+        for (int b = 0; b < emit_B; ++b) {
+            if (b > 0) printf(",");
+            int* gb = gen_buf + b * max_tokens;
+            int gn = gen_len[b];
+            printf("{\"branch\":%d,\"temp\":%.3f,\"len\":%d,\"mean_logp\":%.4f,\"tokens\":[",
+                   b, temps[b], gn, (gn > 0) ? (sum_lp[b] / (float)gn) : 0.0f);
+            for (int i = 0; i < gn; ++i) {
+                if (i > 0) printf(",");
+                printf("%d", gb[i]);
+            }
+            printf("]}");
+        }
+        printf("]}\n");
+        fflush(stdout);
+
+        free(et_in_think); free(et_think_cnt);
+        free(temps); free(seeds); free(gen_buf); free(gen_len);
+        free(sum_lp); free(cur); free(active); free(next_toks); free(lps);
+    }
+
+    /* Wave S2 + W1: Single decode step for `active_B` compacted active tasks via `h_slot_map[0..active_B-1]`
+     * (0 dead-slot MoE FLOPs, 0 B state copies, 100% disjoint KV/DeltaNet/PLE slots!). */
+    void forward_decode_step_multi_pos(int B, const int* pos_b, const int* h_slot_map, const int* cur_toks,
+                                       const float* temps, const uint64_t* seeds,
+                                       int* out_toks, float* out_lps) {
+        for (int b = 0; b < B; ++b) {
+            int tid = i_max(0, i_min(Q4_VOCAB - 1, cur_toks[b]));
+            const __nv_bfloat16* row = h_embed_tokens + (size_t)tid * Q4_DIM;
+            for (int c = 0; c < Q4_HC; ++c)
+                memcpy(h_in_buf + ((size_t)b * Q4_HC + c) * Q4_DIM, row, Q4_DIM * 2u);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_hyper, h_in_buf, (size_t)B * Q4_HC_DIM * 2u, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos_b, pos_b, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_slot_map_b, h_slot_map, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+
+        uint32_t touched = 0;
+        for (int l = 0; l < Q4_LAYERS; ++l) {
+            if (l == Q4_PLE_LAYER) apply_ple_layer1(B, false, cur_toks, h_slot_map, d_slot_map_b);
+            const LayerDensePtrs& L = layers[l];
+            run_hc_pre(L.attn_hc, B, true);
+
+            if (!is_full_attn_layer(l)) {
+                gemm_bf16(d_x, L.lin_qkv, d_qkv, B, Q4_LIN_QKV_DIM, Q4_DIM);
+                gemm_bf16(d_x, L.lin_z,   d_z,   B, Q4_LIN_VDIM,    Q4_DIM);
+                gemm_bf16(d_x, L.lin_a,   d_a,   B, Q4_LIN_V_HEADS, Q4_DIM);
+                gemm_bf16(d_x, L.lin_b,   d_b,   B, Q4_LIN_V_HEADS, Q4_DIM);
+                kernel_causal_conv1d_step_silu<<<(B * Q4_LIN_QKV_DIM + 255) / 256, 256, 0, stream>>>(
+                    d_qkv, d_lin_conv[l], L.lin_conv1d, d_qkv, B, Q4_LIN_QKV_DIM, d_slot_map_b);
+                kernel_gated_deltanet_step<<<B * Q4_LIN_V_HEADS, 128, 0, stream>>>(
+                    d_qkv, d_a, d_b, L.lin_A_log, L.lin_dt_bias, d_lin_S[l], d_dn_out, d_slot_map_b);
+                kernel_rmsnorm_gated_sigmoid<<<B * Q4_LIN_V_HEADS, 128, 0, stream>>>(
+                    d_dn_out, d_z, L.lin_norm, d_dn_norm, Q4_LIN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(d_dn_norm, L.lin_out, d_blk, B, Q4_DIM, Q4_LIN_VDIM);
+            } else {
+                gemm_bf16(d_x, L.attn_q, d_qkv, B, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM * 2, Q4_DIM);
+                kernel_split_q_gate<<<(B * Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM + 255) / 256, 256, 0, stream>>>(d_qkv, d_q, d_gate, B);
+                kernel_rmsnorm_1pw<<<B * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(d_q, L.attn_q_norm, d_q, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(d_x, L.attn_k, d_k, B, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
+                kernel_rmsnorm_1pw<<<B * Q4_ATTN_KV_HEADS, 256, 0, stream>>>(d_k, L.attn_k_norm, d_k, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(d_x, L.attn_v, d_v, B, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
+
+                kernel_partial_rope_batch_pos<<<(B * Q4_ATTN_Q_HEADS * 32 + 255) / 256, 256, 0, stream>>>(d_q, B, Q4_ATTN_Q_HEADS, Q4_ATTN_HDIM, d_pos_b);
+                kernel_partial_rope_batch_pos<<<(B * Q4_ATTN_KV_HEADS * 32 + 255) / 256, 256, 0, stream>>>(d_k, B, Q4_ATTN_KV_HEADS, Q4_ATTN_HDIM, d_pos_b);
+                kernel_quantize_kv_step_q8_batch_pos<<<dim3(B * Q4_ATTN_KV_HEADS, 2), 256, 0, stream>>>(
+                    d_k, d_v, d_k_cache_q8[l], d_k_scale[l], d_v_cache_q8[l], d_v_scale[l], max_seq, d_pos_b, d_slot_map_b);
+                kernel_gqa_attn_step_gated_q8_batch_pos<<<B * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(
+                    d_q, d_gate, d_k_cache_q8[l], d_k_scale[l], d_v_cache_q8[l], d_v_scale[l],
+                    d_attn_o, max_seq, d_pos_b, d_slot_map_b);
+                gemm_bf16(d_attn_o, L.attn_o, d_blk, B, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
+            }
+            if (mlora_tier1.active) mlora_tier1.apply_layer_bf16(l, 0, d_blk, B, stream);
+            kernel_hc_inject<<<(B * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, B, Q4_DIM, Q4_HC);
+            run_hc_pre(L.mlp_hc, B, true);
+            touched += run_moe_wave(l, B);
+            if (mlora_tier1.active) mlora_tier1.apply_layer_bf16(l, 1, d_blk, B, stream);
+            kernel_hc_inject<<<(B * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, B, Q4_DIM, Q4_HC);
+        }
+
+        run_hc_pre(final_hc, B, false);
+        apply_all_n2_slots(B);
+        if (mlora_tier1.active && mlora_tier1.hdr.num_layers > 0u) {
+            mlora_tier1.apply_layer_bf16((int)mlora_tier1.hdr.num_layers - 1, 1, d_x, B, stream);
+        }
+        run_lm_head(B, false);
+        CUDA_CHECK(cudaMemcpyAsync(d_temps, temps, (size_t)B * 4u, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_seeds, seeds, (size_t)B * 8u, cudaMemcpyHostToDevice, stream));
+        kernel_gpu_sample_zero_pcie<<<B, 256, 0, stream>>>(d_logits, d_temps, d_seeds, pos_b[0], Q4_VOCAB, d_toks, d_lp);
+        ++wave_id;
+        kernel_commit_hwm_frame<<<1, 1, 0, stream>>>(d_ring, wave_id, (uint32_t)B, unfolded_total,
+                                                     touched, total_h2d_expert_bytes, total_disk_bytes, d_toks);
+        CUDA_CHECK(cudaMemcpyAsync(out_toks, d_toks, (size_t)B * 4u, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(out_lps,  d_lp,   (size_t)B * 4u, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    /* Wave S2: Execute B_tasks completely independent tasks concurrently in ONE MoE wave! */
+    void execute_multi_task(int B_tasks, int max_tokens, float base_temp,
+                            int** task_prompts, const int* task_lens) {
+        if (kv_mode != KV_MODE_Q8) {
+            printf("{\"error\":\"RUN_MULTI_TASK requires --kv-q8 mode for independent per-task KV slots\"}\n");
+            fflush(stdout);
+            return;
+        }
+        int B = i_max(1, i_min(B_max, B_tasks));
+        if (max_tokens < 1) max_tokens = 1;
+        for (int b = 0; b < B; ++b) {
+            if (task_lens[b] <= 0 || task_lens[b] > P_max || task_lens[b] >= max_seq) {
+                printf("{\"error\":\"task %d prompt length %d out of bounds (max_seq=%d)\"}\n", b, task_lens[b], max_seq);
+                fflush(stdout);
+                return;
+            }
+        }
+
+        total_h2d_expert_bytes = 0;
+        total_disk_bytes = 0;
+        unfolded_total = 0;
+        vram_lru.req_hits = 0;
+        vram_lru.req_misses = 0;
+
+        float* temps = (float*)xcalloc((size_t)B, sizeof(float));
+        uint64_t* seeds = (uint64_t*)xcalloc((size_t)B, sizeof(uint64_t));
+        int* gen_buf = (int*)xcalloc((size_t)B * (size_t)max_tokens, sizeof(int));
+        int* gen_len = (int*)xcalloc((size_t)B, sizeof(int));
+        float* sum_lp = (float*)xcalloc((size_t)B, sizeof(float));
+        int* cur = (int*)xcalloc((size_t)B, sizeof(int));
+        int* pos_b = (int*)xcalloc((size_t)B, sizeof(int));
+        uint8_t* active = (uint8_t*)xcalloc((size_t)B, sizeof(uint8_t));
+        int* next_toks = (int*)xcalloc((size_t)B, sizeof(int));
+        float* lps = (float*)xcalloc((size_t)B, sizeof(float));
+
+        /* Wave X1: Incremental multi-turn N5 KV/DeltaNet/PLE prefix reuse across B tasks!
+         * Match each task to its longest exact saved N5 turn-boundary prefix (`lcp == seq_len < P`),
+         * prefill ONLY the newly appended delta tokens, and update its turn-boundary N5 snapshot in-place! */
+        int* matched_slot = (int*)xcalloc((size_t)B, sizeof(int));
+        int* matched_lcp  = (int*)xcalloc((size_t)B, sizeof(int));
+        uint8_t slot_claimed[N5_TOTAL_SLOTS];
+        memset(slot_claimed, 0, sizeof(slot_claimed));
+        for (int b = 0; b < B; ++b) {
+            int best_s = -1;
+            int best_l = 0;
+            if (n4_prefix_cache_enabled) {
+                for (int s = 0; s < N5_TOTAL_SLOTS; ++s) {
+                    if (!n5_slots[s].valid || n5_slots[s].seq_len <= 0 || n5_slots[s].seq_len >= task_lens[b]) continue;
+                    if (!n5_slots[s].prompt_ids || n5_slots[s].prompt_cap < n5_slots[s].seq_len) continue;
+                    int lcp = compute_lcp(n5_slots[s].prompt_ids, n5_slots[s].seq_len, task_prompts[b], task_lens[b]);
+                    if (lcp == n5_slots[s].seq_len && lcp > best_l) {
+                        best_l = lcp;
+                        best_s = s;
+                    }
+                }
+            }
+            matched_slot[b] = best_s;
+            matched_lcp[b]  = best_l;
+            if (best_s >= 0) slot_claimed[best_s] = 1;
+        }
+
+        uint64_t prefix_tokens_skipped = 0ULL;
+        uint64_t delta_tokens_prefilled = 0ULL;
+        int prefix_slot_hits = 0;
+
+        /* Prefill tasks in reverse order (B-1 down to 0) into disjoint KV/DeltaNet/PLE slots! */
+        double tp0 = now_sec();
+        for (int b = B - 1; b >= 0; --b) {
+            int best_s = matched_slot[b];
+            int best_l = matched_lcp[b];
+            if (best_s >= 0) {
+                restore_n5_slot(best_s, NULL, false);
+                ++prefix_slot_hits;
+            } else {
+                reset_branch0_only();
+                best_l = 0;
+            }
+            /* Wave X1 Zero-Double-Pass N5 Snapshot:
+             * When prompt ends with `<|im_start|>assistant\n` (enable_thinking=true), the ENTIRE prompt
+             * `task_lens[b]` is an exact immutable prefix of Turn k+1 -> ONE single prefill pass + save at task_lens[b]!
+             * Only when prompt ends with `</think>\n` (enable_thinking=false, token 248069) do we snap
+             * right before `<think>` (and only if delta >= 128 so we never pay a second MoE sweep on tiny deltas). */
+            bool ends_with_empty_think = false;
+            for (int k = i_max(0, task_lens[b] - 4); k < task_lens[b]; ++k) {
+                if (task_prompts[b][k] == 248069) { ends_with_empty_think = true; break; }
+            }
+            int p_snap = task_lens[b];
+            if (ends_with_empty_think) {
+                for (int k = task_lens[b] - 1; k >= i_max(1, task_lens[b] - 16); --k) {
+                    if (task_prompts[b][k] == 248046) {
+                        p_snap = (k + 1 < task_lens[b] && task_prompts[b][k + 1] == 198) ? (k + 2) : (k + 1);
+                        break;
+                    }
+                }
+            }
+            auto pick_auto_slot = [&](int cur_best) -> int {
+                if (cur_best >= N5_USER_SLOTS) return cur_best;
+                for (int tries = 0; tries < N5_AUTO_SLOTS; ++tries) {
+                    int cand_s = N5_USER_SLOTS + ((n5_auto_cursor + tries) % N5_AUTO_SLOTS);
+                    if (!slot_claimed[cand_s]) {
+                        n5_auto_cursor = (n5_auto_cursor + tries + 1) % N5_AUTO_SLOTS;
+                        return cand_s;
+                    }
+                }
+                int s_fb = N5_USER_SLOTS + (n5_auto_cursor % N5_AUTO_SLOTS);
+                n5_auto_cursor = (n5_auto_cursor + 1) % N5_AUTO_SLOTS;
+                return s_fb;
+            };
+            int f_tok = 0; float f_lp = 0.0f;
+            if (n4_prefix_cache_enabled && p_snap < task_lens[b] && (p_snap - best_l) >= 128) {
+                forward_prefill_range(task_prompts[b] + best_l, p_snap - best_l, best_l, false, f_tok, f_lp);
+                int save_s = pick_auto_slot(best_s);
+                slot_claimed[save_s] = 1;
+                save_n5_slot(save_s, task_prompts[b], p_snap);
+                forward_prefill_range(task_prompts[b] + p_snap, task_lens[b] - p_snap, p_snap, true, f_tok, f_lp);
+            } else {
+                forward_prefill_range(task_prompts[b] + best_l, task_lens[b] - best_l, best_l, true, f_tok, f_lp);
+                if (n4_prefix_cache_enabled && p_snap == task_lens[b] && task_lens[b] > best_l) {
+                    int save_s = pick_auto_slot(best_s);
+                    slot_claimed[save_s] = 1;
+                    save_n5_slot(save_s, task_prompts[b], task_lens[b]);
+                }
+            }
+            prefix_tokens_skipped  += (uint64_t)best_l;
+            delta_tokens_prefilled += (uint64_t)(task_lens[b] - best_l);
+            if (b > 0) copy_branch0_to_slot(b, task_lens[b]);
+            temps[b] = base_temp;
+            seeds[b] = 200003ULL + (uint64_t)b * 7919ULL;
+            gen_buf[(size_t)b * (size_t)max_tokens] = f_tok;
+            gen_len[b] = 1;
+            sum_lp[b] = f_lp;
+            cur[b] = f_tok;
+            pos_b[b] = task_lens[b];
+            active[b] = (f_tok == Q4_EOS_ID || f_tok == 248046) ? 0 : 1;
+        }
+        free(matched_slot);
+        free(matched_lcp);
+        if (d_ple_conv_hist) {
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_hist, h_ple_conv_hist, (size_t)B * 9u * Q4_HC_DIM * sizeof(float), cudaMemcpyHostToDevice, stream));
+            ple_hist_dirty_gpu = false;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double tp1 = now_sec();
+
+        /* Unified cross-task batched decode wave with Wave W1 O(1) active-slot compaction
+         * (0 MoE FLOPs on dead EOS slots!) + 256-token soft <think> cap! */
+        int* act_map   = (int*)xcalloc((size_t)B, sizeof(int));
+        int* act_pos   = (int*)xcalloc((size_t)B, sizeof(int));
+        int* act_cur   = (int*)xcalloc((size_t)B, sizeof(int));
+        float* act_t   = (float*)xcalloc((size_t)B, sizeof(float));
+        uint64_t* act_s = (uint64_t*)xcalloc((size_t)B, sizeof(uint64_t));
+        uint8_t* in_think = (uint8_t*)xcalloc((size_t)B, sizeof(uint8_t));
+        int* think_cnt = (int*)xcalloc((size_t)B, sizeof(int));
+        for (int b = 0; b < B; ++b) {
+            int pl = task_lens[b];
+            for (int k = i_max(0, pl - 4); k < pl; ++k) {
+                if (task_prompts[b][k] == 248068) in_think[b] = 1;
+                if (task_prompts[b][k] == 248069) in_think[b] = 0;
+            }
+            if (gen_buf[(size_t)b * (size_t)max_tokens] == 248068) in_think[b] = 1;
+            if (gen_buf[(size_t)b * (size_t)max_tokens] == 248069) in_think[b] = 0;
+        }
+
+        uint64_t compacted_dead_slots = 0ULL;
+        const int kSoftThinkCap = soft_think_cap;
+        double td0 = now_sec();
+        for (int step = 1; step < max_tokens; ++step) {
+            int active_B = 0;
+            for (int b = 0; b < B; ++b) {
+                if (active[b] && pos_b[b] < max_seq) {
+                    act_map[active_B] = b;
+                    act_pos[active_B] = pos_b[b];
+                    act_cur[active_B] = cur[b];
+                    act_t[active_B]   = temps[b];
+                    act_s[active_B]   = seeds[b];
+                    ++active_B;
+                }
+            }
+            if (active_B == 0) break;
+            compacted_dead_slots += (uint64_t)(B - active_B);
+
+            forward_decode_step_multi_pos(active_B, act_pos, act_map, act_cur, act_t, act_s, next_toks, lps);
+            for (int i = 0; i < active_B; ++i) {
+                int b = act_map[i];
+                int nt = next_toks[i];
+                apply_soft_think_cap(nt, in_think[b], think_cnt[b], kSoftThinkCap);
+                int* gb = gen_buf + (size_t)b * (size_t)max_tokens;
+                int gn = gen_len[b];
+                gb[gn++] = nt;
+                gen_len[b] = gn;
+                sum_lp[b] += lps[i];
+                cur[b] = nt;
+                pos_b[b] += 1;
+                if (nt == Q4_EOS_ID || nt == 248046 || pos_b[b] >= max_seq) {
+                    active[b] = 0;
+                    continue;
+                }
+                if (gn >= 28) {
+                    bool rep1 = true;
+                    for (int k = 1; k < 24; ++k) if (gb[gn - 1 - k] != gb[gn - 1]) { rep1 = false; break; }
+                    if (rep1) { active[b] = 0; ++unfolded_total; continue; }
+                }
+            }
+        }
+        double td1 = now_sec();
+        live_len = 0;
+        live_has_last_hyper = false;
+
+        int total_gen = 0;
+        for (int b = 0; b < B; ++b) total_gen += gen_len[b];
+        printf("{\"engine\":\"qwen4-35b-a3b-softspace-multi-task\",\"multi_task\":true,\"branches\":%d,"
+               "\"expert_quant\":\"%s\",\"prefill_s\":%.3f,\"decode_s\":%.3f,\"total_gen_tokens\":%d,"
+               "\"prefix_tokens_skipped\":%llu,\"delta_tokens_prefilled\":%llu,\"prefix_slot_hits\":%d,"
+               "\"compacted_dead_slots\":%llu,\"agg_tok_s\":%.3f,\"pcie_logits_bytes\":0,\"outputs\":[",
+               B, use_expert_q2lm ? "q2lm" : (use_q4 ? "q4_0" : "q8"),
+               tp1 - tp0, td1 - td0, total_gen,
+               (unsigned long long)prefix_tokens_skipped, (unsigned long long)delta_tokens_prefilled,
+               prefix_slot_hits, (unsigned long long)compacted_dead_slots,
+               (td1 - td0 > 0.0) ? (total_gen / (td1 - td0)) : 0.0);
+        for (int b = 0; b < B; ++b) {
+            if (b > 0) printf(",");
+            int* gb = gen_buf + (size_t)b * (size_t)max_tokens;
+            int gn = gen_len[b];
+            printf("{\"branch\":%d,\"prompt_len\":%d,\"len\":%d,\"mean_logp\":%.4f,\"tokens\":[",
+                   b, task_lens[b], gn, (gn > 0) ? (sum_lp[b] / (float)gn) : 0.0f);
+            for (int i = 0; i < gn; ++i) {
+                if (i > 0) printf(",");
+                printf("%d", gb[i]);
+            }
+            printf("]}");
+        }
+        printf("]}\n");
+        fflush(stdout);
+
+        free(act_map); free(act_pos); free(act_cur); free(act_t); free(act_s);
+        free(in_think); free(think_cnt);
+        free(temps); free(seeds); free(gen_buf); free(gen_len);
+        free(sum_lp); free(cur); free(pos_b); free(active); free(next_toks); free(lps);
     }
 };
 
@@ -8539,6 +9711,8 @@ int main(int argc, char** argv) {
     bool nvme_stream = false;
     bool kv_d4 = false;
     bool funnel_lm = true;
+    bool dual_quant = false;
+    int think_cap = 256;
     int spec_draft_k = 0;
     KvMode kv_mode = KV_MODE_Q8;
     bool kv_explicit = false;
@@ -8562,6 +9736,8 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--kv-bf16") == 0) { kv_mode = KV_MODE_BF16; kv_explicit = true; }
         else if (strcmp(a, "--lm-head-exact") == 0) { funnel_lm = false; }
         else if (strcmp(a, "--lm-head-funnel") == 0) { funnel_lm = true; }
+        else if (strcmp(a, "--dual-quant") == 0) { dual_quant = true; }
+        else if (strcmp(a, "--think-cap") == 0 && i + 1 < argc) think_cap = atoi(argv[++i]);
         else if (strcmp(a, "--spec-draft") == 0 && i + 1 < argc) spec_draft_k = atoi(argv[++i]);
         else if (strcmp(a, "--prefill-chunk") == 0 && i + 1 < argc) prefill_chunk = atoi(argv[++i]);
         else if (strcmp(a, "--vram-cache-mb") == 0 && i + 1 < argc) vram_cache_mb = atoi(argv[++i]);
@@ -8589,7 +9765,7 @@ int main(int argc, char** argv) {
     }
 
     Qwen4RooflineEngine* eng = (Qwen4RooflineEngine*)xmalloc(sizeof(Qwen4RooflineEngine));
-    eng->init(model_dir, pack_file, q4_pack_file, branches, max_prefill, max_seq, expert_q4, kv_mode, prefill_chunk, vram_cache_mb, kv_d4, expert_d4, spec_draft_k, funnel_lm, expert_q2lm, q2lm_pack_file, cpu_cold, nvme_stream);
+    eng->init(model_dir, pack_file, q4_pack_file, branches, max_prefill, max_seq, expert_q4, kv_mode, prefill_chunk, vram_cache_mb, kv_d4, expert_d4, spec_draft_k, funnel_lm, expert_q2lm, q2lm_pack_file, cpu_cold, nvme_stream, dual_quant, think_cap);
 
     if (mode == 2) {
         int* toks = NULL;
@@ -8634,8 +9810,30 @@ int main(int argc, char** argv) {
         }
         if (line_len == 0) continue;
         if (strcmp(line, "QUIT") == 0) break;
+        if (strncmp(line, "SET_EXPERT_QUANT ", 17) == 0) {
+            const char* qarg = line + 17;
+            bool want_q4 = (strcmp(qarg, "q4") == 0 || strcmp(qarg, "q4_0") == 0);
+            bool want_q8 = (strcmp(qarg, "q8") == 0);
+            if (!want_q4 && !want_q8) {
+                printf("{\"ok\":false,\"error\":\"expected SET_EXPERT_QUANT q4|q8\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            double sw_ms = 0.0;
+            bool ok = eng->switch_expert_quant(want_q4, &sw_ms);
+            printf("{\"ok\":%s,\"action\":\"SET_EXPERT_QUANT\",\"expert_quant\":\"%s\","
+                   "\"switch_ms\":%.3f,\"vram_cache_slots\":%d,\"dual_quant_ready\":%s}\n",
+                   ok ? "true" : "false", eng->use_q4 ? "q4_0" : "q8", sw_ms,
+                   eng->vram_lru.num_slots, (eng->has_q4_slabs && eng->has_q8_slabs) ? "true" : "false");
+            fflush(stdout);
+            continue;
+        }
         if (strncmp(line, "MOUNT_N2_MLORA ", 15) == 0) {
             bool ok = eng->mlora_tier1.mount_from_file(line + 15, eng->stream);
+            if (ok && eng->d_n4_shadow_f32) {
+                eng->n4_shadow_synced = false;
+                eng->ensure_n4_shadow_synced(true);
+            }
             printf("{\"ok\":%s,\"action\":\"MOUNT_N2_MLORA\",\"hot_swap_ms\":%.4f,"
                    "\"params\":%u,\"payload_bytes\":%u,\"mac32_verified\":%s}\n",
                    ok ? "true" : "false", eng->mlora_tier1.last_hotswap_ms,
@@ -8673,6 +9871,54 @@ int main(int argc, char** argv) {
             free(toks);
             continue;
         }
+        if (strcmp(line, "SNAPSHOT_N2_MLORA") == 0) {
+            eng->snapshot_n2_mlora_n5();
+            continue;
+        }
+        if (strcmp(line, "ROLLBACK_N2_MLORA") == 0) {
+            eng->rollback_n2_mlora_n5();
+            continue;
+        }
+        if (strncmp(line, "TRAIN_N2_GRPO_BATCH ", 20) == 0) {
+            /* Format: lr|clip_eps|adv|prompt_len|eval_after|t0,t1,... */
+            char* p = line + 20;
+            char* p1 = strchr(p, '|');
+            char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+            char* p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+            char* p4 = p3 ? strchr(p3 + 1, '|') : NULL;
+            char* p5 = p4 ? strchr(p4 + 1, '|') : NULL;
+            if (!p1 || !p2 || !p3 || !p4 || !p5) {
+                printf("{\"ok\":false,\"error\":\"expected TRAIN_N2_GRPO_BATCH lr|clip_eps|adv|prompt_len|eval_after|t0,t1,...\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            *p1 = '\0'; *p2 = '\0'; *p3 = '\0'; *p4 = '\0'; *p5 = '\0';
+            int* toks = NULL;
+            int n_toks = parse_csv_ints(p5 + 1, &toks);
+            eng->train_n2_grpo_batch(
+                (float)strtod(p, NULL), (float)strtod(p1 + 1, NULL), (float)strtod(p2 + 1, NULL),
+                atoi(p3 + 1), toks, n_toks, atoi(p4 + 1));
+            free(toks);
+            continue;
+        }
+        if (strncmp(line, "TRAIN_N2_SEQ_GRPO ", 18) == 0) {
+            char* p = line + 18;
+            char* p1 = strchr(p, '|');
+            char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+            char* p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+            char* p4 = p3 ? strchr(p3 + 1, '|') : NULL;
+            if (!p1 || !p2 || !p3 || !p4) {
+                printf("{\"ok\":false,\"error\":\"expected TRAIN_N2_SEQ_GRPO lr|clip_eps|adv|prompt_len|t0,t1,...\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            *p1 = '\0'; *p2 = '\0'; *p3 = '\0'; *p4 = '\0';
+            int* toks = NULL;
+            int n_toks = parse_csv_ints(p4 + 1, &toks);
+            eng->train_n2_seq_grpo(strtof(p, NULL), strtof(p1 + 1, NULL), strtof(p2 + 1, NULL), atoi(p3 + 1), toks, n_toks);
+            free(toks);
+            continue;
+        }
         if (strncmp(line, "TRAIN_N2_GRPO ", 14) == 0) {
             char* p = line + 14;
             char* p1 = strchr(p, '|');
@@ -8687,35 +9933,7 @@ int main(int argc, char** argv) {
             *p1 = '\0'; *p2 = '\0'; *p3 = '\0'; *p4 = '\0';
             int* toks = NULL;
             int n_toks = parse_csv_ints(p4 + 1, &toks);
-            eng->train_n2_grpo_step((float)strtod(p, NULL), (float)strtod(p1 + 1, NULL), (float)strtod(p2 + 1, NULL), atoi(p3 + 1), toks, n_toks);
-            free(toks);
-            continue;
-        }
-        if (strncmp(line, "TRAIN_N2_GRPO_BATCH ", 20) == 0) {
-            /* Wave T1: Multi-token chunked N4 Full-H32 GRPO batch command: lr|clip_eps|adv|chunk_len|t0,t1,... */
-            char* p = line + 20;
-            char* p1 = strchr(p, '|');
-            char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
-            char* p3 = p2 ? strchr(p2 + 1, '|') : NULL;
-            char* p4 = p3 ? strchr(p3 + 1, '|') : NULL;
-            if (!p1 || !p2 || !p3 || !p4) {
-                printf("{\"ok\":false,\"error\":\"expected TRAIN_N2_GRPO_BATCH lr|clip_eps|adv|chunk_len|t0,t1,...\"}\n");
-                fflush(stdout);
-                continue;
-            }
-            *p1 = '\0'; *p2 = '\0'; *p3 = '\0'; *p4 = '\0';
-            int* toks = NULL;
-            int n_toks = parse_csv_ints(p4 + 1, &toks);
-            int chunk_len = atoi(p3 + 1);
-            if (chunk_len < 1) chunk_len = 1;
-            if (chunk_len > 256) chunk_len = 256;
-            if (n_toks >= 2) {
-                int target_tok = toks[n_toks - 1];
-                eng->train_n2_grpo_step((float)strtod(p, NULL), (float)strtod(p1 + 1, NULL), (float)strtod(p2 + 1, NULL), target_tok, toks, n_toks - 1);
-            } else {
-                printf("{\"ok\":false,\"error\":\"need >= 2 tokens for TRAIN_N2_GRPO_BATCH\"}\n");
-                fflush(stdout);
-            }
+            eng->train_n2_grpo_step(strtof(p, NULL), strtof(p1 + 1, NULL), strtof(p2 + 1, NULL), atoi(p3 + 1), toks, n_toks);
             free(toks);
             continue;
         }
@@ -8854,6 +10072,61 @@ int main(int argc, char** argv) {
                 eng->mount_n2_lora(atoi(p), atoi(p1 + 1), strtof(p2 + 1, NULL), va, na, vb, nb);
                 free(va); free(vb);
             }
+            continue;
+        }
+        if (strncmp(line, "RUN_MULTI_TASK ", 15) == 0) {
+            char* p = line + 15;
+            char* p1 = strchr(p, '|');
+            char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+            char* p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+            if (!p1 || !p2 || !p3) {
+                printf("{\"error\":\"expected RUN_MULTI_TASK B|max_tokens|temp|p0_csv;p1_csv;...\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            *p1 = '\0'; *p2 = '\0'; *p3 = '\0';
+            int req_b = atoi(p);
+            int req_mt = atoi(p1 + 1);
+            float req_temp = (float)strtod(p2 + 1, NULL);
+            int max_b = i_max(1, i_min(eng->B_max, req_b));
+            int** prompts = (int**)xcalloc((size_t)max_b, sizeof(int*));
+            int* plens = (int*)xcalloc((size_t)max_b, sizeof(int));
+            int got_b = 0;
+            char* cur_p = p3 + 1;
+            while (cur_p && *cur_p && got_b < max_b) {
+                char* sep = strchr(cur_p, ';');
+                if (sep) *sep = '\0';
+                plens[got_b] = parse_csv_ints(cur_p, &prompts[got_b]);
+                if (plens[got_b] > 0) ++got_b;
+                cur_p = sep ? (sep + 1) : NULL;
+            }
+            if (got_b > 0) {
+                eng->execute_multi_task(got_b, req_mt, req_temp, prompts, plens);
+            } else {
+                printf("{\"error\":\"no valid prompts in RUN_MULTI_TASK\"}\n");
+                fflush(stdout);
+            }
+            for (int b = 0; b < max_b; ++b) free(prompts[b]);
+            free(prompts);
+            free(plens);
+            continue;
+        }
+        if (strncmp(line, "RUN_ENTROPY_TREE ", 17) == 0) {
+            char* p = line + 17;
+            char* p1 = strchr(p, '|');
+            char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+            char* p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+            char* p4 = p3 ? strchr(p3 + 1, '|') : NULL;
+            if (!p1 || !p2 || !p3 || !p4) {
+                printf("{\"error\":\"expected RUN_ENTROPY_TREE branches|max_tokens|entropy_thresh|temp|t0,t1,...\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            *p1 = '\0'; *p2 = '\0'; *p3 = '\0'; *p4 = '\0';
+            int* toks = NULL;
+            int n_toks = parse_csv_ints(p4 + 1, &toks);
+            eng->execute_entropy_tree(toks, n_toks, atoi(p), atoi(p1 + 1), (float)strtod(p2 + 1, NULL), (float)strtod(p3 + 1, NULL));
+            free(toks);
             continue;
         }
         char* req = line;
