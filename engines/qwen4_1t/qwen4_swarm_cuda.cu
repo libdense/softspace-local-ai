@@ -8258,18 +8258,35 @@ struct Qwen4RooflineEngine {
             return;
         }
         ensure_n4_shadow_synced(false);
+        const bool do_eval_after = (eval_after & 1) != 0;
+        const bool prefix_focus  = (eval_after & 2) != 0;
+        const bool deep_24l      = (eval_after & 4) != 0;
         int resp_len = n_toks - prompt_len;
         int T = (resp_len < 16) ? resp_len : 16;
         if (T > 32) T = 32;
         int pos_list[32];
-        for (int k = 0; k < T; ++k) {
-            int off = (T == 1) ? (resp_len - 1) : ((k * (resp_len - 1)) / (T - 1));
-            pos_list[k] = prompt_len + off;
+        if (prefix_focus && resp_len > 8 && T >= 8) {
+            /* RLVR v3 Prefix-Focused Mode: pin first 8 grad positions directly on opening tokens [0..7]
+             * (<tool_call>\n{"name": / <think> / {"analysis":) and spread remaining T-8 across tail! */
+            for (int k = 0; k < 8; ++k) pos_list[k] = prompt_len + k;
+            int rem_k = T - 8;
+            int rem_span = resp_len - 8;
+            for (int j = 0; j < rem_k; ++j) {
+                int off = (rem_k == 1) ? (rem_span - 1) : ((j * (rem_span - 1)) / (rem_k - 1));
+                pos_list[8 + j] = prompt_len + 8 + off;
+            }
+        } else {
+            for (int k = 0; k < T; ++k) {
+                int off = (T == 1) ? (resp_len - 1) : ((k * (resp_len - 1)) / (T - 1));
+                pos_list[k] = prompt_len + off;
+            }
         }
         float adv_c = fmaxf(-1.0f - clip_eps, fminf(1.0f + clip_eps, advantage));
         double sum_lp0 = 0.0;
+        double first_lp0 = 0.0;
         double last_lp0 = 0.0;
-        int start_l = i_max(0, (int)mlora_tier1.hdr.num_layers - 16);
+        int n_upd_layers = deep_24l ? 24 : 16;
+        int start_l = i_max(0, (int)mlora_tier1.hdr.num_layers - n_upd_layers);
 
         reset_states();
         int cur_pos = 0;
@@ -8291,6 +8308,7 @@ struct Qwen4RooflineEngine {
             CUDA_CHECK(cudaMemcpyAsync(h_bf16, d_x, (size_t)Q4_DIM * 2u, cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             sum_lp0 += (double)st0[0];
+            if (k == 0) first_lp0 = (double)st0[0];
             last_lp0 = (double)st0[0];
 
             float w_tgt[Q4_DIM], w_top[Q4_DIM];
@@ -8306,7 +8324,8 @@ struct Qwen4RooflineEngine {
                 gk[d] = g;
                 gnorm2 += g * g;
             }
-            float inv_gn = 1.0f / sqrtf(fmaxf(gnorm2, 1e-12f));
+            float w_pos = (prefix_focus && k < 4) ? 2.0f : 1.0f;
+            float inv_gn = w_pos / sqrtf(fmaxf(gnorm2, 1e-12f));
             for (int d = 0; d < Q4_DIM; ++d) gk[d] *= inv_gn;
         }
 
@@ -8340,26 +8359,27 @@ struct Qwen4RooflineEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
         double delta_lp = 0.0;
-        double last_lp1 = last_lp0;
-        if (eval_after) {
-            int plen_last = pos_list[T - 1];
-            int target_last = toks[plen_last];
+        double ref_lp0 = prefix_focus ? first_lp0 : last_lp0;
+        double ref_lp1 = ref_lp0;
+        if (do_eval_after) {
+            int plen_chk = prefix_focus ? pos_list[0] : pos_list[T - 1];
+            int target_chk = toks[plen_chk];
             int ft = 0; float flp = 0.0f;
             reset_states();
-            forward_prefill_range(toks, plen_last, 0, true, ft, flp, true);
-            kernel_mlora_target_logp<<<1, 256, 0, stream>>>(d_logits, Q4_VOCAB, target_last, mlora_tier1.d_logp_stats);
+            forward_prefill_range(toks, plen_chk, 0, true, ft, flp, true);
+            kernel_mlora_target_logp<<<1, 256, 0, stream>>>(d_logits, Q4_VOCAB, target_chk, mlora_tier1.d_logp_stats);
             float st1[4] = {0, 0, 0, 0};
             CUDA_CHECK(cudaMemcpyAsync(st1, mlora_tier1.d_logp_stats, 16u, cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            last_lp1 = (double)st1[0];
-            delta_lp = last_lp1 - last_lp0;
+            ref_lp1 = (double)st1[0];
+            delta_lp = ref_lp1 - ref_lp0;
         }
         printf("{\"ok\":true,\"action\":\"TRAIN_N2_GRPO_BATCH\",\"n4_fp32_shadow\":true,"
-               "\"positions\":%d,\"layers_updated\":%d,\"mean_logp_before\":%.6f,"
+               "\"prefix_focus\":%s,\"positions\":%d,\"layers_updated\":%d,\"mean_logp_before\":%.6f,"
                "\"last_logp_before\":%.6f,\"last_logp_after\":%.6f,\"delta_logp\":%.6f,"
                "\"adv_clipped\":%.4f,\"pcie_logits_bytes\":0,\"hot_disk_write_bytes_delta\":0}\n",
-               T, (int)mlora_tier1.hdr.num_layers - start_l,
-               sum_lp0 / (double)T, last_lp0, last_lp1, delta_lp, adv_c);
+               prefix_focus ? "true" : "false", T, (int)mlora_tier1.hdr.num_layers - start_l,
+               sum_lp0 / (double)T, ref_lp0, ref_lp1, delta_lp, adv_c);
         fflush(stdout);
     }
 
