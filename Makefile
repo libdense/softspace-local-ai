@@ -29,7 +29,8 @@ cpu: bin/libsoftdeck.so \
      bin/qwen4_jolt_sc100m_cpu \
      bin/kimi_k31_packer \
      bin/kimi_k31_p1_transcoder \
-     bin/kimi_k31_nvme_warmer
+     bin/kimi_k31_nvme_warmer \
+     bin/test_pulsar_pbit_cpu_ref
 
 bin/libsoftdeck.so: coprocessor/src/softdeck.c coprocessor/include/softdeck.h
 	@mkdir -p bin
@@ -54,6 +55,10 @@ bin/hf_v3_publication_bench: coprocessor/tests/hf_v3_publication_bench.c
 bin/pulsar: $(PULSAR_SRCS) $(PULSAR_DIR)/src/pulsar_cli.c
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -I$(PULSAR_DIR)/include $(PULSAR_SRCS) $(PULSAR_DIR)/src/pulsar_cli.c -o $@
+
+bin/test_pulsar_pbit_cpu_ref: $(PULSAR_DIR)/src/test_pulsar_pbit_cpu_ref.c $(PULSAR_DIR)/include/pulsar_pbit_mixed_lattice.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -I$(PULSAR_DIR)/include $< -o $@
 
 bin/dsv41_warmpack2: engines/jolt_dsv41/dsv41_warmpack2.c engines/jolt_dsv41/dsv41_warmpack.h engines/jolt_dsv41/dsv41_hwm1_state_table.h
 	@mkdir -p bin
@@ -85,7 +90,8 @@ cuda: bin/hyperfactored_v3_f1_f5_sm86 \
       bin/dsv41_gpu_session \
       bin/dsv41_swarmchamber_100m_sm75_sm86 \
       bin/qwen4_jolt_sc100m_sm75_sm86 \
-      bin/kimi_k31_session
+      bin/kimi_k31_session \
+      bin/test_pulsar_pbit_lattice_sm75_sm86
 
 bin/hyperfactored_v3_f1_f5_sm86: coprocessor/cuda/hyperfactored_v3_f1_f5_sm86.cu
 	@mkdir -p bin
@@ -101,7 +107,7 @@ bin/qwen4_iouring_merlin.o: engines/qwen4_1t/qwen4_iouring_merlin.c engines/qwen
 
 bin/qwen4_swarm_cuda: engines/qwen4_1t/qwen4_swarm_cuda.cu engines/qwen4_1t/kv_cavity_o1.cuh engines/qwen4_1t/hwm1_n2_mlora.cuh engines/qwen4_1t/qwen4_hwm1_state_table.h engines/qwen4_1t/qwen4_q2lm_kernels.cuh engines/qwen4_1t/qwen4_wmma_prefill.cuh bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o
 	@mkdir -p bin
-	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -arch=$(CUDA_ARCH) --fmad=false -Iengines/qwen4_1t $< bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o -lcublas -Xlinker -lpthread -lm -o $@
+	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86 --fmad=false -Iengines/qwen4_1t $< bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o -lcublas -Xlinker -lpthread -lm -o $@
 
 bin/test_hwm1_n2_mlora: engines/qwen4_1t/test_hwm1_n2_mlora.cu engines/qwen4_1t/hwm1_n2_mlora.cuh
 	@mkdir -p bin
@@ -117,7 +123,7 @@ bin/dsv41_iouring_merlin.o: engines/jolt_dsv41/dsv41_iouring_merlin.c engines/jo
 
 bin/dsv41_gpu_session: engines/jolt_dsv41/dsv41_gpu_session.cu engines/jolt_dsv41/dsv41_gpu_session.h engines/jolt_dsv41/dsv41_hwm1_state_table.h engines/jolt_dsv41/dsv41_warmpack.h bin/dsv41_cpu_avx2_local.o bin/dsv41_iouring_merlin.o
 	@mkdir -p bin
-	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 --fmad=false -Iengines/jolt_dsv41 $< bin/dsv41_cpu_avx2_local.o bin/dsv41_iouring_merlin.o -Xlinker -lpthread -lm -o $@
+	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86 --fmad=false -Iengines/jolt_dsv41 $< bin/dsv41_cpu_avx2_local.o bin/dsv41_iouring_merlin.o -Xlinker -lpthread -lm -o $@
 
 bin/dsv41_swarmchamber_100m_sm75_sm86: engines/jolt_dsv41/dsv41_swarmchamber_100m_sm75_sm86.cu engines/jolt_dsv41/dsv41_swarmchamber_100m_core.h
 	@mkdir -p bin
@@ -130,6 +136,10 @@ bin/qwen4_jolt_sc100m_sm75_sm86: engines/qwen4_1t/qwen4_jolt_sc100m_sm75_sm86.cu
 bin/kimi_k31_session: engines/jolt_pulsar_kimi/kimi_k31/kimi_k31_session.cu
 	@mkdir -p bin
 	$(NVCC) $(NVCC_CCBIN) -O3 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 --fmad=false -Iengines/jolt_pulsar_kimi/kimi_k31 $< -Xlinker -lpthread -lm -o $@
+
+bin/test_pulsar_pbit_lattice_sm75_sm86: $(PULSAR_DIR)/cuda/test_pulsar_pbit_lattice_sm75_sm86.cu $(PULSAR_DIR)/include/pulsar_pbit_mixed_lattice.h
+	@mkdir -p bin
+	$(NVCC) $(NVCC_CCBIN) -O3 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86 --fmad=false -Xptxas -v -I$(PULSAR_DIR)/include $< -o $@
 
 wasm: coprocessor/wasm/softdeck.wasm $(PULSAR_DIR)/wasm/pulsar.wasm
 
@@ -168,6 +178,7 @@ test: cpu
 	./bin/hf_v3_f1_f5_parity 2
 	./bin/hf_v3_publication_bench
 	./bin/dsv41_sc100m_cpu
+	./bin/test_pulsar_pbit_cpu_ref
 	./bin/pulsar --selftest 2>/dev/null || ./bin/pulsar selftest 2>/dev/null || ./bin/pulsar --help >/dev/null
 	python3 -B -O scripts/setup_models.py --list >/dev/null
 	python3 -B -O scripts/setup_models.py --detect-hw >/dev/null

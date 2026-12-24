@@ -1,0 +1,16 @@
+{
+  "blocks": 16384,
+  "weights": 524288,
+  "cos_h32_e8v": 0.993488,
+  "cos_h32_e8v_pbit": 0.99362,
+  "pbit_outliers": 1128,
+  "outlier_rate_pct": 0.2151,
+  "tensor": "model.language_model.layers.0.mlp.experts.down_proj",
+  "dtype": "BF16",
+  "shape": [
+    256,
+    2048,
+    512
+  ],
+  "model": "Qwen4-35B-A3B-real-bf16-expert"
+}

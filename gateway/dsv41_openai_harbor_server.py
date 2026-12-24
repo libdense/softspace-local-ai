@@ -407,12 +407,13 @@ def parse_dsv41_output(raw_text: str, allowed_tools: set[str] | None = None) -> 
         else:
             reasoning = text[:tc_idx].strip()
         text = text[tc_idx + len(THINK_CLOSE) :].lstrip()
-    elif text.startswith(THINK_OPEN):
-        reasoning = text[len(THINK_OPEN) :].strip()
-        text = ""
+    elif THINK_OPEN in text:
+        to_idx = text.find(THINK_OPEN)
+        reasoning = text[to_idx + len(THINK_OPEN) :].strip()
+        text = text[:to_idx].strip()
 
     tool_calls: list[dict[str, Any]] = []
-    clean_text = text
+    clean_text = text.replace(THINK_OPEN, "").replace(THINK_CLOSE, "").strip()
 
     for blk_m in DSML_CALLS_RE.finditer(text):
         blk = blk_m.group(1)
@@ -720,12 +721,14 @@ class Dsv41HarborCoordinator:
         model_id: str = "deepseek-v4.1-flash-softspace-jolt",
         ipr_enabled: bool = True,
         default_branches: int = 4,
+        strict_openevals: bool = False,
     ) -> None:
         self.engine = engine
         self.tokenizer = tokenizer
         self.model_id = model_id
-        self.ipr_enabled = ipr_enabled
-        self.default_branches = max(1, min(4, default_branches))
+        self.strict_openevals = bool(strict_openevals)
+        self.ipr_enabled = False if self.strict_openevals else ipr_enabled
+        self.default_branches = 1 if self.strict_openevals else max(1, min(4, default_branches))
         self.vault = EngineeringVaultO1()
         self.metrics: dict[str, Any] = {
             "requests": 0,
@@ -775,13 +778,14 @@ class Dsv41HarborCoordinator:
         } or None
 
         max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 512)
+        max_tokens = max(1, min(max_tokens, 32768))
         temperature = float(req.get("temperature", 0.0 if not self.ipr_enabled else 0.35))
         top_p = float(req.get("top_p", 0.95))
         seed = int(req.get("seed", 42))
         reasoning_effort = req.get("reasoning_effort", "high")
         thinking = bool(req.get("enable_thinking", True))
-        branches = int(req.get("ipr_branches", self.default_branches if self.ipr_enabled else 1))
-        if not self.ipr_enabled:
+        branches = 1 if self.strict_openevals else int(req.get("ipr_branches", self.default_branches if self.ipr_enabled else 1))
+        if not self.ipr_enabled or self.strict_openevals:
             branches = 1
 
         extra_hints: list[str] = []
@@ -994,7 +998,20 @@ def make_handler(coord: Dsv41HarborCoordinator):
                 self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:
-            if self.path != "/v1/chat/completions":
+            path = self.path.split("?", 1)[0]
+            if path == "/apply-template":
+                clen = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                req = json.loads(raw.decode("utf-8"))
+                rendered = format_dsv41_chat_prompt(
+                    list(req.get("messages", [])),
+                    tools=req.get("tools") or None,
+                    thinking=bool(req.get("enable_thinking", True)),
+                    reasoning_effort=req.get("reasoning_effort", "high"),
+                )
+                self._send_json(200, {"prompt": rendered})
+                return
+            if path != "/v1/chat/completions":
                 self._send_json(404, {"error": "not_found"})
                 return
             clen = int(self.headers.get("Content-Length", "0"))
@@ -1048,7 +1065,7 @@ def main() -> int:
     ap.add_argument("--model-dir", required=True, help="DeepSeek-V4.1-Flash tokenizer.json directory")
     ap.add_argument("--wp2", required=True, help="Path to 40-layer .wp2 pack")
     ap.add_argument("--mha64-sidecar", default="", help="Path to 40-layer Q8 MHA64 .hwm1 sidecar")
-    ap.add_argument("--mha64-q4-sidecar", default="", help="Path to 40-layer Q4 MHA64 .hwm1 sidecar (100% VRAM resident)")
+    ap.add_argument("--mha64-q4-sidecar", default="", help="Path to 40-layer Q4 MHA64 .hwm1 sidecar (full VRAM resident)")
     ap.add_argument("--csa2-sidecar", required=True, help="Path to CSA2 + mHC .hwm1 sidecar")
     ap.add_argument("--mxfp4-index", default="", help="Path to HWM1MXI4 exact MXFP4 expert index")
     ap.add_argument("--cpu-cold-mxfp4", action="store_true", help="Run RAM-resident MXFP4 experts on 5 pinned AVX2 cores")
@@ -1057,11 +1074,19 @@ def main() -> int:
     ap.add_argument("--mtp3", action="store_true", help="Enable lossless MTP-3 batched verification for B=1")
     ap.add_argument("--ram-lru", type=int, default=2048, help="Host RAM expert LRU cache slots")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8081)
+    ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--model-id", default="deepseek-v4.1-flash-softspace-jolt")
     ap.add_argument("--branches", type=int, default=4)
     ap.add_argument("--disable-ipr", action="store_true", help="Plain 1-shot mode (Arm A baseline)")
+    ap.add_argument(
+        "--strict-openevals",
+        action="store_true",
+        default=False,
+        help="Strict OpenEvals mode: 0 prompt mutation, 0 shadow sandbox, 0 hidden retries, 1 pass/turn",
+    )
     args = ap.parse_args()
+    if os.environ.get("SERVE_EXPOSED") == "1" and args.host == "127.0.0.1":
+        args.host = "0.0.0.0"
 
     tok = PureStdlibDsv41Tokenizer(Path(args.model_dir))
     eng = Dsv41ServeEngine(
@@ -1075,15 +1100,16 @@ def main() -> int:
         model_dir=Path(args.model_dir),
         cpu_cold_mxfp4=bool(args.cpu_cold_mxfp4),
         vram_mxfp4_slots=int(args.vram_mxfp4_slots),
-        entropy_thresh=float(args.entropy_thresh),
+        entropy_thresh=0.0 if args.strict_openevals else float(args.entropy_thresh),
         enable_mtp3=bool(args.mtp3),
     )
     coord = Dsv41HarborCoordinator(
         eng,
         tok,
         model_id=args.model_id,
-        ipr_enabled=not args.disable_ipr,
-        default_branches=args.branches,
+        ipr_enabled=(not args.disable_ipr) and (not args.strict_openevals),
+        default_branches=1 if args.strict_openevals else args.branches,
+        strict_openevals=bool(args.strict_openevals),
     )
 
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(coord))

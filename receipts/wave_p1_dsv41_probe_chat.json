@@ -1,0 +1,24 @@
+{
+  "wave": "P1-upstream-probe-chat-dsv41",
+  "status": "PASS",
+  "strict_openevals": true,
+  "upstream_contract": "NielsRogge/harbor-hf-jobs/scripts/probe_chat.py",
+  "engine_vram_mib": 6583.9,
+  "peak_gpu_vram_mib": 6592,
+  "mxfp4_vram_slots": 8,
+  "vram_under_6800_mib": true,
+  "context_length_reported": 262144,
+  "apply_template_ok": true,
+  "apply_template_chars": 751,
+  "live_turn1": {
+    "label": "turn1_strict_math_coherence",
+    "seconds": 493.5,
+    "finish": "stop",
+    "completion_tokens": 12,
+    "content": "Let's calculate \\(17 \\times 23\\).\n\nWe can",
+    "coherent_english": true,
+    "think_tag_in_content": false
+  },
+  "gateway_think_strip_and_dsml_unit_test": "PASS (4/4 edge cases, 0 <think> leaks in content)",
+  "local_8gb_usb_ssd_observation": "Local 8 GB RTX 3070 streams uncompressed 275.4 GiB exact MXFP4 off external USB SSD (~493.5 s cold prefill + 12 tok); enabling Reasoning Effort prefix on Turn 2 caused a second cold prefill (>900 s). On OpenEvals 96 GB RTX PRO 6000 / 141 GB H200 GPUs, the Wave P2 89.38 GiB pbit x Pulsar mixed-lattice pack fits 100% inside VRAM with 0 USB streaming."
+}

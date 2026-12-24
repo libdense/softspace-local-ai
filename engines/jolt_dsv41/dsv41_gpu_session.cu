@@ -6984,15 +6984,21 @@ static int jolt_dsv41_init_chunk_and_vram_mxfp4(Dsv41GpuSession *s, int max_vram
         size_t vf = 0, vt = 0;
         if (cudaMemGetInfo(&vf, &vt) == cudaSuccess) {
             const size_t E_BYTES = 18800640U;
-            const size_t kSafetyReserve = 512ULL * 1024ULL * 1024ULL;
-            const size_t kHardVramCap   = 6560ULL * 1024ULL * 1024ULL; /* leaves headroom <= 6.70 GiB total! */
+            const bool is_high_vram_gpu = (vt > (16ULL * 1024ULL * 1024ULL * 1024ULL));
+            const size_t kSafetyReserve = is_high_vram_gpu
+                ? (4096ULL * 1024ULL * 1024ULL)
+                : (640ULL * 1024ULL * 1024ULL);
+            const size_t kHardVramCap   = is_high_vram_gpu
+                ? (vt - kSafetyReserve)
+                : (6600ULL * 1024ULL * 1024ULL); /* strict <= 6.75 GiB on 8 GB GPUs; full HBM3e on 96-141 GB GPUs! */
             size_t used = (vt > vf) ? (vt - vf) : 0ULL;
             size_t avail_by_free = (vf > kSafetyReserve) ? (vf - kSafetyReserve) : 0ULL;
             size_t avail_by_cap  = (kHardVramCap > used) ? (kHardVramCap - used) : 0ULL;
             size_t avail = (avail_by_free < avail_by_cap) ? avail_by_free : avail_by_cap;
             uint32_t cap = (uint32_t)(avail / E_BYTES);
             if (max_vram_slots > 0 && cap > (uint32_t)max_vram_slots) cap = (uint32_t)max_vram_slots;
-            if (cap > 48U) cap = 48U;
+            const uint32_t kMaxAutoCap = is_high_vram_gpu ? 6144U : 14U;
+            if (cap > kMaxAutoCap) cap = kMaxAutoCap;
             if (cap >= 2U) {
                 if (cudaMalloc(&s->d_mxfp4_vram_slab, (size_t)cap * E_BYTES) == cudaSuccess) {
                     s->mxfp4_vram_keys = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));

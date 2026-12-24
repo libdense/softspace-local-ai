@@ -1,0 +1,41 @@
+{
+  "wave": "P2-salience-tables",
+  "status": "PASS",
+  "qwen4": {
+    "model_kind": "qwen4-35b-a3b-softspace-1t",
+    "layers": 40,
+    "experts_per_layer": 256,
+    "total_experts": 10240,
+    "tier_b_hot_experts": 2560,
+    "tier_c_cold_e8v_pbit_experts": 7680,
+    "hot_fraction": 0.25,
+    "raw_total_gib": 36.0,
+    "packed_total_gib": 14.6,
+    "compression_ratio": 2.466,
+    "fits_single_rtx_pro_6000_96gb": true,
+    "fits_local_125gib_ram": true,
+    "table_l1d_bytes": 15424,
+    "imp3_mac32": "0xa945785f",
+    "mdl_dummy_rejected": 64,
+    "contamination_overlap": 0
+  },
+  "deepseek_v41": {
+    "model_kind": "deepseek-v4.1-flash-softspace",
+    "layers": 40,
+    "experts_per_layer": 384,
+    "total_experts": 15360,
+    "tier_b_hot_experts": 2000,
+    "tier_c_cold_e8v_pbit_experts": 13360,
+    "hot_fraction": 0.1302,
+    "raw_total_gib": 275.4,
+    "packed_total_gib": 89.38,
+    "compression_ratio": 3.081,
+    "fits_single_rtx_pro_6000_96gb": true,
+    "fits_local_125gib_ram": true,
+    "table_l1d_bytes": 15424,
+    "imp3_mac32": "0xedae7b80",
+    "mdl_dummy_rejected": 64,
+    "contamination_overlap": 0
+  },
+  "wall_ms": 83.33
+}

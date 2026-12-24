@@ -1,0 +1,17 @@
+{
+  "status": "PASS",
+  "salience_inbound_verified": true,
+  "salience_imp3_mac32": "0xa945785f",
+  "tensor": "model.language_model.layers.0.mlp.experts.down_proj",
+  "blocks_packed": 1024,
+  "weights_packed": 32768,
+  "pbit_outliers": 69,
+  "outlier_rate_pct": 0.2106,
+  "mean_cosine": 0.993581,
+  "raw_bf16_bytes": 65536,
+  "packed_sidecar_bytes": 13128,
+  "effective_ratio_vs_bf16": 4.992,
+  "imp9_seal_bytes": 224,
+  "imp9_tamper_refused": "128/128",
+  "wall_ms": 2161.89
+}

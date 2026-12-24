@@ -1,0 +1,15 @@
+{
+  "blocks": 16384,
+  "weights": 524288,
+  "cos_h32_e8v": 0.992318,
+  "cos_h32_e8v_pbit": 0.992464,
+  "pbit_outliers": 1048,
+  "outlier_rate_pct": 0.1999,
+  "tensor": "aligner.w1.weight",
+  "dtype": "BF16",
+  "shape": [
+    5120,
+    9216
+  ],
+  "model": "DeepSeek-V4.1-Flash-real-bf16"
+}
