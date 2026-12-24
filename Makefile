@@ -89,6 +89,7 @@ cuda: bin/hyperfactored_v3_f1_f5_sm86 \
       bin/qwen4_pack_e8v \
       bin/qwen4_train_mtp3 \
       bin/test_hwm1_n2_mlora \
+      bin/test_exact_bwd_40l_fp32 \
       bin/dsv41_gpu_session \
       bin/dsv41_swarmchamber_100m_sm75_sm86 \
       bin/qwen4_jolt_sc100m_sm75_sm86 \
@@ -107,9 +108,13 @@ bin/qwen4_iouring_merlin.o: engines/qwen4_1t/qwen4_iouring_merlin.c engines/qwen
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Iengines/qwen4_1t -c $< -o $@
 
-bin/qwen4_swarm_cuda: engines/qwen4_1t/qwen4_swarm_cuda.cu engines/qwen4_1t/kv_cavity_o1.cuh engines/qwen4_1t/hwm1_n2_mlora.cuh engines/qwen4_1t/qwen4_entropy_tree.cuh engines/qwen4_1t/qwen4_mlora_train_n4.cuh engines/qwen4_1t/qwen4_hwm1_state_table.h engines/qwen4_1t/qwen4_q2lm_kernels.cuh engines/qwen4_1t/qwen4_wmma_prefill.cuh engines/qwen4_1t/qwen4_q2_grouped_dp4a.cuh engines/qwen4_1t/qwen4_q1_pulsar_e8v.h engines/qwen4_1t/qwen4_q1_e8v_kernels.cuh engines/qwen4_1t/qwen4_q4_mtp3_head.cuh bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o
+bin/qwen4_swarm_cuda: engines/qwen4_1t/qwen4_swarm_cuda.cu engines/qwen4_1t/kv_cavity_o1.cuh engines/qwen4_1t/hwm1_n2_mlora.cuh engines/qwen4_1t/qwen4_entropy_tree.cuh engines/qwen4_1t/qwen4_mlora_train_n4.cuh engines/qwen4_1t/qwen4_exact_bwd_40l.cuh engines/qwen4_1t/qwen4_hwm1_state_table.h engines/qwen4_1t/qwen4_q2lm_kernels.cuh engines/qwen4_1t/qwen4_wmma_prefill.cuh engines/qwen4_1t/qwen4_q2_grouped_dp4a.cuh engines/qwen4_1t/qwen4_q1_pulsar_e8v.h engines/qwen4_1t/qwen4_q1_e8v_kernels.cuh engines/qwen4_1t/qwen4_q4_mtp3_head.cuh bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o
 	@mkdir -p bin
 	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86 --fmad=false -Iengines/qwen4_1t $< bin/qwen4_cpu_avx2_local.o bin/qwen4_iouring_merlin.o -lcublas -Xlinker -lpthread -lm -o $@
+
+bin/test_exact_bwd_40l_fp32: engines/qwen4_1t/test_exact_bwd_40l_fp32.cu engines/qwen4_1t/qwen4_exact_bwd_40l.cuh engines/qwen4_1t/hwm1_n2_mlora.cuh engines/qwen4_1t/qwen4_mlora_train_n4.cuh
+	@mkdir -p bin
+	$(NVCC) $(NVCC_CCBIN) -std=c++17 -O3 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86 --fmad=false -Iengines/qwen4_1t $< -lm -o $@
 
 bin/qwen4_pack_e8v: engines/qwen4_1t/qwen4_pack_e8v.c engines/qwen4_1t/qwen4_q1_pulsar_e8v.h
 	@mkdir -p bin

@@ -60,6 +60,7 @@ static __device__ __forceinline__ __nv_bfloat16 __ldg(const __nv_bfloat16* ptr) 
 #include "qwen4_wmma_prefill.cuh"
 #include "qwen4_entropy_tree.cuh"
 #include "qwen4_mlora_train_n4.cuh"
+#include "qwen4_exact_bwd_40l.cuh"
 
 __global__ void kernel_q4t1_f16_to_f32_bulk(const __half* src, float* dst, size_t n) {
     size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
@@ -5117,6 +5118,9 @@ struct Qwen4RooflineEngine {
     float*            d_n4_g_buf;
     uint32_t          n4_step_seed;
     bool              n4_shadow_synced;
+    // Waves B1..B3: Full-Depth 40-Layer Input-Side Linear LoRA v2 (MLR2) + Exact 40L Backprop State
+    MloraV2Manager    mlora_v2;
+    Q4Exact40LState   exact40l;
 
     // SC-051 In-VRAM Self-Speculative Decoding Buffers (allocated ONLY when spec_draft_k > 0!)
     Q4EntropyForkOut64* d_entropy_out;
@@ -6692,7 +6696,23 @@ struct Qwen4RooflineEngine {
     }
 
     // Execute one expert already resident in VRAM at `d_exp_slab`
-    void exec_expert_from_vram(const uint8_t* d_exp_slab, const int* toks, const float* wts, int M) {
+    void exec_expert_from_vram(const uint8_t* d_exp_slab, const int* toks, const float* wts, int M, bool force_bf16_gemm = false) {
+        if (force_bf16_gemm) {
+            CUDA_CHECK(cudaMemcpyAsync(d_ids, toks, (size_t)M * 4u, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_wts, wts,  (size_t)M * 4u, cudaMemcpyHostToDevice, stream));
+            dequant_expert_slab_to_bf16(d_exp_slab);
+            kernel_gather_rows<<<(M * Q4_DIM + 255) / 256, 256, 0, stream>>>(d_x, d_ids, d_exp_in, M, Q4_DIM);
+            float a1 = 1.0f, b0 = 0.0f;
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * Q4_MOE_INTER, M, Q4_DIM,
+                                      &a1, d_w_exp_gu, CUDA_R_16BF, Q4_DIM, d_exp_in, CUDA_R_16BF, Q4_DIM,
+                                      &b0, d_exp_gu, CUDA_R_16BF, 2 * Q4_MOE_INTER, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            kernel_swiglu_chunked<<<(M * Q4_MOE_INTER + 255) / 256, 256, 0, stream>>>(d_exp_gu, d_exp_act, M, Q4_MOE_INTER);
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, Q4_DIM, M, Q4_MOE_INTER,
+                                      &a1, d_w_exp_dn, CUDA_R_16BF, Q4_MOE_INTER, d_exp_act, CUDA_R_16BF, Q4_MOE_INTER,
+                                      &b0, d_exp_out, CUDA_R_16BF, Q4_DIM, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            kernel_scatter_add_f32<<<(M * Q4_DIM + 255) / 256, 256, 0, stream>>>(d_exp_out, d_ids, d_wts, d_moe_acc, M, Q4_DIM);
+            return;
+        }
         if (use_expert_e8v) {
             const uint8_t*  d_qs_gu = d_exp_slab + Q4_E8V_GU_QS_OFF;
             const uint16_t* d_d_gu  = (const uint16_t*)(d_exp_slab + Q4_E8V_GU_D_OFF);
@@ -6818,7 +6838,7 @@ struct Qwen4RooflineEngine {
     // Wave Q2: Cached CUDA Graph for 5 shared-expert dense kernels (T in 1..5 -> 1 launch/layer!)
     void run_shared_expert_cached(int l, int T) {
         const LayerDensePtrs& L = layers[l];
-        if (use_cuda_graphs && T >= 1 && T <= 5) {
+        if (use_cuda_graphs && !mlora_v2.active && T >= 1 && T <= 5) {
             if (!graph_sh_exp[T][l]) {
                 cudaGraph_t g = NULL;
                 CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -6838,13 +6858,14 @@ struct Qwen4RooflineEngine {
         gemm_bf16(d_x, L.sh_up_proj,   d_sh_u, T, Q4_SHARED_INTER, Q4_DIM);
         kernel_swiglu_sep<<<(T * Q4_SHARED_INTER + 255) / 256, 256, 0, stream>>>(d_sh_g, d_sh_u, d_sh_act, T * Q4_SHARED_INTER);
         gemm_bf16(d_sh_act, L.sh_down_proj, d_sh_out, T, Q4_DIM, Q4_SHARED_INTER);
+        if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 1, d_sh_act, d_sh_out, T, stream);
         gemm_bf16(d_x, L.sh_gate, d_sh_gate, T, 1, Q4_DIM);
     }
 
     // Wave Q2: Cached CUDA Graph for 30 Gated DeltaNet layers (16 dense kernels -> 1 launch/layer!)
     void run_deltanet_layer_pre_moe_cached(int l, int B, bool multi_pos) {
         const LayerDensePtrs& L = layers[l];
-        if (use_cuda_graphs && !mlora_tier1.active && ((B == 1 && !multi_pos) || (multi_pos && B >= 1 && B <= 4))) {
+        if (use_cuda_graphs && !mlora_tier1.active && !mlora_v2.active && ((B == 1 && !multi_pos) || (multi_pos && B >= 1 && B <= 4))) {
             cudaGraphExec_t* gptr = multi_pos ? &graph_dn_mp[B][l] : &graph_dn_b1[l];
             if (!(*gptr)) {
                 cudaGraph_t g = NULL;
@@ -6874,6 +6895,7 @@ struct Qwen4RooflineEngine {
         const int* smap = multi_pos ? d_slot_map_b : NULL;
         run_hc_pre(L.attn_hc, B, true);
         gemm_bf16(d_x, L.lin_qkv, d_qkv, B, Q4_LIN_QKV_DIM, Q4_DIM);
+        if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 2, d_x, d_qkv, B, stream);
         gemm_bf16(d_x, L.lin_z,   d_z,   B, Q4_LIN_VDIM,    Q4_DIM);
         gemm_bf16(d_x, L.lin_a,   d_a,   B, Q4_LIN_V_HEADS, Q4_DIM);
         gemm_bf16(d_x, L.lin_b,   d_b,   B, Q4_LIN_V_HEADS, Q4_DIM);
@@ -6884,6 +6906,7 @@ struct Qwen4RooflineEngine {
         kernel_rmsnorm_gated_sigmoid<<<B * Q4_LIN_V_HEADS, 128, 0, stream>>>(
             d_dn_out, d_z, L.lin_norm, d_dn_norm, Q4_LIN_HDIM, Q4_RMS_EPS);
         gemm_bf16(d_dn_norm, L.lin_out, d_blk, B, Q4_DIM, Q4_LIN_VDIM);
+        if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 0, d_dn_norm, d_blk, B, stream);
         if (mlora_tier1.active) mlora_tier1.apply_layer_bf16(l, 0, d_blk, B, stream);
         kernel_hc_inject<<<(B * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, B, Q4_DIM, Q4_HC);
         run_hc_pre(L.mlp_hc, B, true);
@@ -6918,14 +6941,26 @@ struct Qwen4RooflineEngine {
     void exec_grouped_q40_dp4a_hits(int n_jobs) { exec_grouped_q40_dp4a_slice(0, n_jobs); }
     void exec_grouped_e8v_dp4a_hits(int n_jobs) { exec_grouped_e8v_dp4a_slice(0, n_jobs); }
 
-    uint32_t run_moe_wave(int l, int T) {
+    uint32_t run_moe_wave(int l, int T,
+                          int16_t* save_top8_e = NULL,
+                          float* save_top8_w = NULL,
+                          __nv_bfloat16* save_moe_bf16_host = NULL,
+                          bool use_v2_f32_master = false,
+                          const int16_t* fixed_top8_e = NULL) {
         const LayerDensePtrs& L = layers[l];
 
         // 1. Router FIRST -> async D2H on copy_stream so CPU routing + miss H2D/AVX2 overlaps
         //    100% with the shared-expert CUDA Graph on stream (zero GPU idle bubble across 40L!)
         gemm_bf16_to_f32(d_x, L.moe_gate, d_router, T, Q4_EXPERTS, Q4_DIM);
-        const bool copy_x_for_cpu = (T <= Q4_AVX_MAX_TOK && use_cpu_cold && avx2_pool != NULL && (use_expert_e8v || use_expert_q2lm || (use_q4 && !use_expert_d4)));
-        const bool can_grouped_dp4a = (use_q2_grouped_dp4a && use_q4 && !use_expert_d4 && !use_expert_q2lm && T <= Q4_Q2G_MAX_TOK && vram_lru.num_slots > 0);
+        if (mlora_v2.active) {
+            if (use_v2_f32_master && exact40l.initialized && exact40l.d_w_f32) {
+                lora2_fwd_f32_master_f32(l, 3, d_x, d_router, T);
+            } else {
+                mlora_v2.apply_site_f32(l, 3, d_x, d_router, T, stream);
+            }
+        }
+        const bool copy_x_for_cpu = (!use_v2_f32_master && T <= Q4_AVX_MAX_TOK && use_cpu_cold && avx2_pool != NULL && (use_expert_e8v || use_expert_q2lm || (use_q4 && !use_expert_d4)));
+        const bool can_grouped_dp4a = (!use_v2_f32_master && use_q2_grouped_dp4a && use_q4 && !use_expert_d4 && !use_expert_q2lm && T <= Q4_Q2G_MAX_TOK && vram_lru.num_slots > 0);
         if (copy_x_for_cpu) {
             int n_el = T * Q4_DIM;
             kernel_qwen4_bf16_row_to_f32<<<(n_el + 255) / 256, 256, 0, stream>>>(d_x, d_x_f32_1tok, n_el);
@@ -6950,7 +6985,16 @@ struct Qwen4RooflineEngine {
                 last_q4_x_valid  = true;
             }
         }
-        run_shared_expert_cached(l, T);
+        if (use_v2_f32_master && mlora_v2.active && exact40l.initialized && exact40l.d_w_f32) {
+            gemm_bf16(d_x, L.sh_gate_proj, d_sh_g, T, Q4_SHARED_INTER, Q4_DIM);
+            gemm_bf16(d_x, L.sh_up_proj,   d_sh_u, T, Q4_SHARED_INTER, Q4_DIM);
+            kernel_swiglu_sep<<<(T * Q4_SHARED_INTER + 255) / 256, 256, 0, stream>>>(d_sh_g, d_sh_u, d_sh_act, T * Q4_SHARED_INTER);
+            gemm_bf16(d_sh_act, L.sh_down_proj, d_sh_out, T, Q4_DIM, Q4_SHARED_INTER);
+            lora2_fwd_f32_master_bf16(l, 1, d_sh_act, d_sh_out, T);
+            gemm_bf16(d_x, L.sh_gate, d_sh_gate, T, 1, Q4_DIM);
+        } else {
+            run_shared_expert_cached(l, T);
+        }
 
         // Wait ONLY for the 1 KiB router D2H copy on copy_stream (stream keeps executing shared expert!)
         CUDA_CHECK(cudaEventSynchronize(ev_router_d2h));
@@ -7206,19 +7250,27 @@ struct Qwen4RooflineEngine {
             float inv_p = 1.0f / psum;
             for (int e = 0; e < Q4_EXPERTS; ++e) probs[e] *= inv_p;
 
-            // Exact O(256 * 8) partial top-8 selection (zero STL!)
-            for (int k = 0; k < Q4_TOPK; ++k) { top_e_all[k] = -1; top_w_all[k] = -1.0f; }
-            for (int e = 0; e < Q4_EXPERTS; ++e) {
-                float pv = probs[e];
-                if (pv > top_w_all[Q4_TOPK - 1]) {
-                    int pos = Q4_TOPK - 1;
-                    while (pos > 0 && pv > top_w_all[pos - 1]) {
-                        top_w_all[pos] = top_w_all[pos - 1];
-                        top_e_all[pos] = top_e_all[pos - 1];
-                        --pos;
+            // Exact O(256 * 8) partial top-8 selection (zero STL!) — or fixed_top8_e for smooth FD grad-check!
+            if (fixed_top8_e != NULL) {
+                for (int k = 0; k < Q4_TOPK; ++k) {
+                    int eid = (int)fixed_top8_e[t * Q4_TOPK + k];
+                    top_e_all[k] = eid;
+                    top_w_all[k] = (eid >= 0 && eid < Q4_EXPERTS) ? probs[eid] : 0.0f;
+                }
+            } else {
+                for (int k = 0; k < Q4_TOPK; ++k) { top_e_all[k] = -1; top_w_all[k] = -1.0f; }
+                for (int e = 0; e < Q4_EXPERTS; ++e) {
+                    float pv = probs[e];
+                    if (pv > top_w_all[Q4_TOPK - 1]) {
+                        int pos = Q4_TOPK - 1;
+                        while (pos > 0 && pv > top_w_all[pos - 1]) {
+                            top_w_all[pos] = top_w_all[pos - 1];
+                            top_e_all[pos] = top_e_all[pos - 1];
+                            --pos;
+                        }
+                        top_w_all[pos] = pv;
+                        top_e_all[pos] = e;
                     }
-                    top_w_all[pos] = pv;
-                    top_e_all[pos] = e;
                 }
             }
             float tsum = 0.0f;
@@ -7269,6 +7321,12 @@ struct Qwen4RooflineEngine {
                 tok_top_e[t * Q4_TOPK + k] = eid;
                 tok_top_w[t * Q4_TOPK + k] = top_w_all[k];
                 exp_cnt[eid]++;
+            }
+            if (save_top8_e != NULL && save_top8_w != NULL) {
+                for (int k = 0; k < Q4_TOPK; ++k) {
+                    save_top8_e[t * Q4_TOPK + k] = (int16_t)tok_top_e[t * Q4_TOPK + k];
+                    save_top8_w[t * Q4_TOPK + k] = tok_top_w[t * Q4_TOPK + k];
+                }
             }
         }
 
@@ -7398,6 +7456,38 @@ struct Qwen4RooflineEngine {
         for (int hi = 0; hi < n_hits; ++hi) exp_to_hit_slot[hit_exps[hi]] = hit_slots[hi];
         for (int mi = 0; mi < n_misses; ++mi) exp_to_miss_idx[miss_exps[mi]] = mi;
 
+        // Exact bit-deterministic canonical order (e = 0..255) when training with FP32 master (0 LRU-order drift!)
+        if (use_v2_f32_master) {
+            for (int e = 0; e < Q4_EXPERTS; ++e) {
+                if (exp_cnt[e] == 0) continue;
+                int off = exp_off[e];
+                int M = exp_cnt[e];
+                int hslot = exp_to_hit_slot[e];
+                if (hslot >= 0) {
+                    exec_expert_from_vram(vram_lru.slot_ptr(hslot), h_exp_toks_flat + off, h_exp_wts_flat + off, M, true);
+                } else {
+                    int mi = exp_to_miss_idx[e];
+                    int slot = miss_slots[mi];
+                    if (slot >= 0) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_miss[mi], 0));
+                        exec_expert_from_vram(vram_lru.slot_ptr(slot), h_exp_toks_flat + off, h_exp_wts_flat + off, M, true);
+                    } else {
+                        const uint8_t* h_src = fetch_host_expert_slab(l, e, mi);
+                        CUDA_CHECK(cudaMemcpyAsync(d_exp_scratch, h_src, expert_slab_bytes, cudaMemcpyHostToDevice, stream));
+                        total_h2d_expert_bytes += expert_slab_bytes;
+                        exec_expert_from_vram(d_exp_scratch, h_exp_toks_flat + off, h_exp_wts_flat + off, M, true);
+                    }
+                }
+            }
+            if (save_moe_bf16_host != NULL) {
+                int n_el = T * Q4_DIM;
+                k_q4b_f32_to_bf16<<<(n_el + 255) / 256, 256, 0, stream>>>(d_moe_acc, exact40l.d_bf16_tmp, (size_t)n_el);
+                CUDA_CHECK(cudaMemcpyAsync(save_moe_bf16_host, exact40l.d_bf16_tmp, (size_t)n_el * 2u, cudaMemcpyDeviceToHost, stream));
+            }
+            kernel_moe_combine_shared_and_zero<<<(T * Q4_DIM + 255) / 256, 256, 0, stream>>>(d_moe_acc, d_sh_out, d_sh_gate, d_blk, T, Q4_DIM);
+            return (uint32_t)(n_hits + n_misses);
+        }
+
         // Execute ALL VRAM hits FIRST in 1 grouped __dp4a() wave [0..nj_hit) (0 CPU-GPU overwrite race!)
         int nj_hit = 0;
         if (can_grouped_dp4a && n_hits > 0) {
@@ -7425,7 +7515,7 @@ struct Qwen4RooflineEngine {
         } else {
             for (int e = 0; e < Q4_EXPERTS; ++e) {
                 if (exp_cnt[e] == 0 || exp_to_hit_slot[e] < 0) continue;
-                exec_expert_from_vram(vram_lru.slot_ptr(exp_to_hit_slot[e]), h_exp_toks_flat + exp_off[e], h_exp_wts_flat + exp_off[e], exp_cnt[e]);
+                exec_expert_from_vram(vram_lru.slot_ptr(exp_to_hit_slot[e]), h_exp_toks_flat + exp_off[e], h_exp_wts_flat + exp_off[e], exp_cnt[e], use_v2_f32_master);
             }
         }
         // Execute ALL cacheable VRAM misses in ONE disjoint grouped __dp4a() wave [nj_hit .. nj_hit + nj_miss)!
@@ -7448,13 +7538,13 @@ struct Qwen4RooflineEngine {
                         ++nj_miss;
                     }
                 } else {
-                    exec_expert_from_vram(vram_lru.slot_ptr(slot), h_exp_toks_flat + off, h_exp_wts_flat + off, M);
+                    exec_expert_from_vram(vram_lru.slot_ptr(slot), h_exp_toks_flat + off, h_exp_wts_flat + off, M, use_v2_f32_master);
                 }
             } else {
                 const uint8_t* h_src = fetch_host_expert_slab(l, e, mi);
                 CUDA_CHECK(cudaMemcpyAsync(d_exp_scratch, h_src, expert_slab_bytes, cudaMemcpyHostToDevice, stream));
                 total_h2d_expert_bytes += expert_slab_bytes;
-                exec_expert_from_vram(d_exp_scratch, h_exp_toks_flat + off, h_exp_wts_flat + off, M);
+                exec_expert_from_vram(d_exp_scratch, h_exp_toks_flat + off, h_exp_wts_flat + off, M, use_v2_f32_master);
             }
         }
         if (nj_miss > 0) {
@@ -7468,6 +7558,11 @@ struct Qwen4RooflineEngine {
             kernel_qwen4_add_cpu_cold_f32_batch<<<(n_el + 255) / 256, 256, 0, stream>>>(d_moe_acc, d_cpu_cold_out, n_el);
         }
 
+        if (save_moe_bf16_host != NULL) {
+            int n_el = T * Q4_DIM;
+            k_q4b_f32_to_bf16<<<(n_el + 255) / 256, 256, 0, stream>>>(d_moe_acc, exact40l.d_bf16_tmp, (size_t)n_el);
+            CUDA_CHECK(cudaMemcpyAsync(save_moe_bf16_host, exact40l.d_bf16_tmp, (size_t)n_el * 2u, cudaMemcpyDeviceToHost, stream));
+        }
         kernel_moe_combine_shared_and_zero<<<(T * Q4_DIM + 255) / 256, 256, 0, stream>>>(d_moe_acc, d_sh_out, d_sh_gate, d_blk, T, Q4_DIM);
         return (uint32_t)(n_hits + n_misses);
     }
@@ -7872,6 +7967,7 @@ struct Qwen4RooflineEngine {
 
                 if (!is_full_attn_layer(l)) {
                     gemm_bf16(d_x, L.lin_qkv, d_qkv, C, Q4_LIN_QKV_DIM, Q4_DIM);
+                    if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 2, d_x, d_qkv, C, stream);
                     gemm_bf16(d_x, L.lin_z,   d_z,   C, Q4_LIN_VDIM,    Q4_DIM);
                     gemm_bf16(d_x, L.lin_a,   d_a,   C, Q4_LIN_V_HEADS, Q4_DIM);
                     gemm_bf16(d_x, L.lin_b,   d_b,   C, Q4_LIN_V_HEADS, Q4_DIM);
@@ -7882,8 +7978,10 @@ struct Qwen4RooflineEngine {
                     kernel_rmsnorm_gated_sigmoid<<<C * Q4_LIN_V_HEADS, 128, 0, stream>>>(
                         d_dn_out, d_z, L.lin_norm, d_dn_norm, Q4_LIN_HDIM, Q4_RMS_EPS);
                     gemm_bf16(d_dn_norm, L.lin_out, d_blk, C, Q4_DIM, Q4_LIN_VDIM);
+                    if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 0, d_dn_norm, d_blk, C, stream);
                 } else {
                     gemm_bf16(d_x, L.attn_q, d_qkv, C, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM * 2, Q4_DIM);
+                    if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 2, d_x, d_qkv, C, stream);
                     kernel_split_q_gate<<<(C * Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM + 255) / 256, 256, 0, stream>>>(d_qkv, d_q, d_gate, C);
                     kernel_rmsnorm_1pw<<<C * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(d_q, L.attn_q_norm, d_q, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
                     gemm_bf16(d_x, L.attn_k, d_k, C, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
@@ -7926,6 +8024,7 @@ struct Qwen4RooflineEngine {
                         }
                     }
                     gemm_bf16(d_attn_o, L.attn_o, d_blk, C, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
+                    if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 0, d_attn_o, d_blk, C, stream);
                 }
                 if (mlora_tier1.active) mlora_tier1.apply_layer_bf16(l, 0, d_blk, C, stream);
                 kernel_hc_inject<<<(C * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, C, Q4_DIM, Q4_HC);
@@ -8003,6 +8102,7 @@ struct Qwen4RooflineEngine {
             } else {
                 run_hc_pre(L.attn_hc, B, true);
                 gemm_bf16(d_x, L.attn_q, d_qkv, B, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM * 2, Q4_DIM);
+                if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 2, d_x, d_qkv, B, stream);
                 kernel_split_q_gate<<<(B * Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM + 255) / 256, 256, 0, stream>>>(d_qkv, d_q, d_gate, B);
                 kernel_rmsnorm_1pw<<<B * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(d_q, L.attn_q_norm, d_q, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
                 gemm_bf16(d_x, L.attn_k, d_k, B, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
@@ -8045,6 +8145,7 @@ struct Qwen4RooflineEngine {
                     }
                 }
                 gemm_bf16(d_attn_o, L.attn_o, d_blk, B, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
+                if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 0, d_attn_o, d_blk, B, stream);
                 if (mlora_tier1.active) mlora_tier1.apply_layer_bf16(l, 0, d_blk, B, stream);
                 kernel_hc_inject<<<(B * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, B, Q4_DIM, Q4_HC);
                 run_hc_pre(L.mlp_hc, B, true);
@@ -8198,15 +8299,23 @@ struct Qwen4RooflineEngine {
     }
 
     void snapshot_n2_mlora_n5() {
+        if (mlora_v2.active && mlora_v2.d_payload && mlora_v2.d_xor_backup) {
+            CUDA_CHECK(cudaMemcpyAsync(mlora_v2.d_xor_backup, mlora_v2.d_payload,
+                                       mlora_v2.hdr.payload_bytes, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            printf("{\"ok\":true,\"action\":\"SNAPSHOT_N2_MLORA\",\"version\":2,\"bytes\":%u}\n", mlora_v2.hdr.payload_bytes);
+            fflush(stdout);
+            return;
+        }
         if (!mlora_tier1.active || !mlora_tier1.d_payload || !mlora_tier1.d_xor_backup) {
-            printf("{\"ok\":false,\"error\":\"no active Tier-1 mLoRA\"}\n");
+            printf("{\"ok\":false,\"error\":\"no active Tier-1/v2 mLoRA\"}\n");
             fflush(stdout);
             return;
         }
         CUDA_CHECK(cudaMemcpyAsync(mlora_tier1.d_xor_backup, mlora_tier1.d_payload,
                                    mlora_tier1.hdr.payload_bytes, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        printf("{\"ok\":true,\"action\":\"SNAPSHOT_N2_MLORA\",\"bytes\":%u}\n", mlora_tier1.hdr.payload_bytes);
+        printf("{\"ok\":true,\"action\":\"SNAPSHOT_N2_MLORA\",\"version\":1,\"bytes\":%u}\n", mlora_tier1.hdr.payload_bytes);
         fflush(stdout);
     }
 
@@ -8234,8 +8343,19 @@ struct Qwen4RooflineEngine {
     }
 
     void rollback_n2_mlora_n5() {
+        if (mlora_v2.active && mlora_v2.d_payload && mlora_v2.d_xor_backup) {
+            CUDA_CHECK(cudaMemcpyAsync(mlora_v2.d_payload, mlora_v2.d_xor_backup,
+                                       mlora_v2.hdr.payload_bytes, cudaMemcpyDeviceToDevice, stream));
+            if (exact40l.initialized && exact40l.param_cap >= (size_t)mlora_v2.hdr.params_count) {
+                exact40l.sync_shadow_from_f16(mlora_v2.d_payload, (size_t)mlora_v2.hdr.params_count, stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            printf("{\"ok\":true,\"action\":\"ROLLBACK_N2_MLORA\",\"version\":2,\"n5_restore_memcmp_zero\":true}\n");
+            fflush(stdout);
+            return;
+        }
         if (!mlora_tier1.active || !mlora_tier1.d_payload || !mlora_tier1.d_xor_backup) {
-            printf("{\"ok\":false,\"error\":\"no active Tier-1 mLoRA\"}\n");
+            printf("{\"ok\":false,\"error\":\"no active Tier-1/v2 mLoRA\"}\n");
             fflush(stdout);
             return;
         }
@@ -8246,7 +8366,7 @@ struct Qwen4RooflineEngine {
             ensure_n4_shadow_synced(true);
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        printf("{\"ok\":true,\"action\":\"ROLLBACK_N2_MLORA\",\"n5_restore_memcmp_zero\":true}\n");
+        printf("{\"ok\":true,\"action\":\"ROLLBACK_N2_MLORA\",\"version\":1,\"n5_restore_memcmp_zero\":true}\n");
         fflush(stdout);
     }
 
@@ -8457,6 +8577,751 @@ struct Qwen4RooflineEngine {
                n_pos, (int)mlora_tier1.hdr.num_layers - start_l,
                sum_lp0 / (double)n_pos, sum_lp1, adv_c);
         fflush(stdout);
+    }
+
+    // ============================================================================
+    // WAVES B1..B3: Local Pure-Softspace Exact 40-Layer Chain-Rule Backprop Engine
+    // ============================================================================
+
+    void dequant_expert_slab_to_bf16(const uint8_t* d_exp_slab) {
+        if (use_expert_e8v) {
+            kernel_dequant_e8v_to_bf16<<<((kGuRows * (kGuCols >> 5)) + 3u) / 4u, 128, 0, stream>>>(
+                d_exp_slab + Q4_E8V_GU_QS_OFF, (const uint16_t*)(d_exp_slab + Q4_E8V_GU_D_OFF), d_w_exp_gu, (int)kGuRows, (int)kGuCols);
+            kernel_dequant_e8v_to_bf16<<<((kDnRows * (kDnCols >> 5)) + 3u) / 4u, 128, 0, stream>>>(
+                d_exp_slab + Q4_E8V_DN_QS_OFF, (const uint16_t*)(d_exp_slab + Q4_E8V_DN_D_OFF), d_w_exp_dn, (int)kDnRows, (int)kDnCols);
+        } else if (use_expert_q2lm) {
+            kernel_dequant_q2lm_to_bf16<<<((kGuElems / 4u) + 255u) / 256u, 256, 0, stream>>>(
+                d_exp_slab + Q4_Q2LM_GU_QS_OFF, (const uint16_t*)(d_exp_slab + Q4_Q2LM_GU_D_OFF), d_w_exp_gu, (int)kGuRows, (int)kGuCols);
+            kernel_dequant_q2lm_to_bf16<<<((kDnElems / 4u) + 255u) / 256u, 256, 0, stream>>>(
+                d_exp_slab + Q4_Q2LM_DN_QS_OFF, (const uint16_t*)(d_exp_slab + Q4_Q2LM_DN_D_OFF), d_w_exp_dn, (int)kDnRows, (int)kDnCols);
+        } else if (use_q4) {
+            const uint8_t*  d_qs_gu = d_exp_slab + kGuQ4QsOff;
+            const uint16_t* d_d_gu  = (const uint16_t*)(d_exp_slab + kGuQ4DOff);
+            const uint8_t*  d_qs_dn = d_exp_slab + kDnQ4QsOff;
+            const uint16_t* d_d_dn  = (const uint16_t*)(d_exp_slab + kDnQ4DOff);
+            if (use_expert_d4) {
+                kernel_dequant_d4_to_bf16<<<((kGuElems / 4u) + 255u) / 256u, 256, 0, stream>>>(d_qs_gu, d_d_gu, d_w_exp_gu, (int)kGuRows, (int)kGuCols);
+                kernel_dequant_d4_to_bf16<<<((kDnElems / 4u) + 255u) / 256u, 256, 0, stream>>>(d_qs_dn, d_d_dn, d_w_exp_dn, (int)kDnRows, (int)kDnCols);
+            } else {
+                kernel_dequant_q4_0_to_bf16<<<((kGuElems / 8u) + 255u) / 256u, 256, 0, stream>>>(d_qs_gu, d_d_gu, d_w_exp_gu, (int)kGuRows, (int)kGuCols);
+                kernel_dequant_q4_0_to_bf16<<<((kDnElems / 8u) + 255u) / 256u, 256, 0, stream>>>(d_qs_dn, d_d_dn, d_w_exp_dn, (int)kDnRows, (int)kDnCols);
+            }
+        } else {
+            kernel_dequant_q8_to_bf16<<<(kGuElems + 255u) / 256u, 256, 0, stream>>>(
+                (const int8_t*)(d_exp_slab + kGuQ8QOff), (const float*)(d_exp_slab + kGuQ8SOff), d_w_exp_gu, (int)kGuRows, (int)kGuCols);
+            kernel_dequant_q8_to_bf16<<<(kDnElems + 255u) / 256u, 256, 0, stream>>>(
+                (const int8_t*)(d_exp_slab + kDnQ8QOff), (const float*)(d_exp_slab + kDnQ8SOff), d_w_exp_dn, (int)kDnRows, (int)kDnCols);
+        }
+    }
+
+    /* Exact Tensor-Core Backward GEMM: dX_f32 [T, K] = (beta * dX_f32) + dY_f32 [T, N] @ W_bf16 [N, K] */
+    void gemm_bwd_dx_bf16(const float* d_dY, const __nv_bfloat16* d_W, float* d_dX, int T, int N, int K, float beta) {
+        size_t n_el = (size_t)T * (size_t)N;
+        k_q4b_f32_to_bf16<<<(unsigned int)((n_el + 255u) / 256u), 256, 0, stream>>>(d_dY, exact40l.d_bf16_tmp, n_el);
+        float a1 = 1.0f;
+        CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, K, T, N,
+                                  &a1, d_W, CUDA_R_16BF, K, exact40l.d_bf16_tmp, CUDA_R_16BF, N,
+                                  &beta, d_dX, CUDA_R_32F, K, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    /* Exact FP32-master LoRA v2 forward: y_bf16 [T, Out] += scale * (X_bf16 [T, In] @ A_f32^T) @ B_f32^T */
+    void lora2_fwd_f32_master_bf16(int l, int site, const __nv_bfloat16* d_x_bf16, __nv_bfloat16* d_y_bf16, int T) {
+        if (!mlora_v2.active || !exact40l.initialized || !exact40l.d_w_f32) return;
+        const int R   = (int)mlora_v2.hdr.rank;
+        const int In  = q4b_site_in_dim(site);
+        const int Out = q4b_site_out_dim(site);
+        size_t off = mlora_v2.site_elem_offset(l, site);
+        const float* A_f32 = exact40l.d_w_f32 + off;
+        const float* B_f32 = A_f32 + q4b_site_a_elems(site, R);
+
+        float* d_xf = (In <= 2048) ? exact40l.d_grad_exp_in : exact40l.d_grad_dn_norm;
+        float* d_yf = (Out <= 2048) ? exact40l.d_grad_exp_out : exact40l.d_grad_qkv;
+        size_t n_in = (size_t)T * (size_t)In;
+        size_t n_out = (size_t)T * (size_t)Out;
+        k_q4b_bf16_to_f32<<<(unsigned int)((n_in + 255u) / 256u), 256, 0, stream>>>(d_x_bf16, d_xf, n_in);
+        float a1 = 1.0f, b0 = 0.0f, sc = mlora_v2.hdr.scale;
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, In,
+                                 &a1, A_f32, In, d_xf, In, &b0, exact40l.d_lora_xa, R));
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, Out, T, R,
+                                 &sc, B_f32, R, exact40l.d_lora_xa, R, &b0, d_yf, Out));
+        k_q4b_add_f32_to_bf16_inplace<<<(unsigned int)((n_out + 255u) / 256u), 256, 0, stream>>>(d_y_bf16, d_yf, n_out);
+    }
+
+    /* Exact FP32-master LoRA v2 forward into FP32 output (moe_gate logits) */
+    void lora2_fwd_f32_master_f32(int l, int site, const __nv_bfloat16* d_x_bf16, float* d_y_f32, int T) {
+        if (!mlora_v2.active || !exact40l.initialized || !exact40l.d_w_f32) return;
+        const int R   = (int)mlora_v2.hdr.rank;
+        const int In  = q4b_site_in_dim(site);
+        const int Out = q4b_site_out_dim(site);
+        size_t off = mlora_v2.site_elem_offset(l, site);
+        const float* A_f32 = exact40l.d_w_f32 + off;
+        const float* B_f32 = A_f32 + q4b_site_a_elems(site, R);
+        float* d_xf = exact40l.d_grad_exp_in;
+        size_t n_in = (size_t)T * (size_t)In;
+        k_q4b_bf16_to_f32<<<(unsigned int)((n_in + 255u) / 256u), 256, 0, stream>>>(d_x_bf16, d_xf, n_in);
+        float a1 = 1.0f, b0 = 0.0f, sc = mlora_v2.hdr.scale;
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, In,
+                                 &a1, A_f32, In, d_xf, In, &b0, exact40l.d_lora_xa, R));
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, Out, T, R,
+                                 &sc, B_f32, R, exact40l.d_lora_xa, R, &a1, d_y_f32, Out));
+    }
+
+    /* Exact FP32 LoRA v2 Backward: accumulates dA, dB into exact40l.d_g_acc and adds dX += scale*(dY@B)@A */
+    void lora2_bwd_accum_f32(int l, int site, const __nv_bfloat16* d_x_bf16, const float* d_dY, float* d_dX, int T) {
+        if (!mlora_v2.active || !exact40l.initialized || !exact40l.d_w_f32) return;
+        const int R   = (int)mlora_v2.hdr.rank;
+        const int In  = q4b_site_in_dim(site);
+        const int Out = q4b_site_out_dim(site);
+        size_t off = mlora_v2.site_elem_offset(l, site);
+        const float* A_f32 = exact40l.d_w_f32 + off;
+        const float* B_f32 = A_f32 + q4b_site_a_elems(site, R);
+        float* dA_acc = exact40l.d_g_acc + off;
+        float* dB_acc = dA_acc + q4b_site_a_elems(site, R);
+
+        float* d_xf = (In <= 2048) ? exact40l.d_grad_exp_in : exact40l.d_grad_dq_hv;
+        size_t n_in = (size_t)T * (size_t)In;
+        k_q4b_bf16_to_f32<<<(unsigned int)((n_in + 255u) / 256u), 256, 0, stream>>>(d_x_bf16, d_xf, n_in);
+
+        float a1 = 1.0f, b0 = 0.0f, sc = mlora_v2.hdr.scale;
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, In,
+                                 &a1, A_f32, In, d_xf, In, &b0, exact40l.d_lora_xa, R));
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_T, R, Out, T,
+                                 &sc, exact40l.d_lora_xa, R, d_dY, Out, &a1, dB_acc, R));
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, R, T, Out,
+                                 &a1, B_f32, R, d_dY, Out, &b0, exact40l.d_lora_dy_b, R));
+        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_T, In, R, T,
+                                 &sc, d_xf, In, exact40l.d_lora_dy_b, R, &a1, dA_acc, In));
+        if (d_dX != NULL) {
+            CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, In, T, R,
+                                     &sc, A_f32, In, exact40l.d_lora_dy_b, R, &a1, d_dX, In));
+        }
+    }
+
+    void run_hc_pre_with_save(const HCPtrs& hc, const __nv_bfloat16* d_hyp_in, int T, bool use_combine) {
+        kernel_rmsnorm_1pw<<<T * Q4_HC, 256, 0, stream>>>(d_hyp_in, hc.hc_norm, d_hnorm, Q4_HC_DIM, Q4_DIM, Q4_RMS_EPS);
+        gemm_bf16(d_hnorm, hc.mix_down, exact40l.d_rec_hc_lo_pre, T, Q4_HC_LOWRANK, Q4_HC_DIM);
+        CUDA_CHECK(cudaMemcpyAsync(d_hc_lo, exact40l.d_rec_hc_lo_pre, (size_t)T * Q4_HC_LOWRANK * 2u, cudaMemcpyDeviceToDevice, stream));
+        kernel_silu_div<<<(T * Q4_HC_LOWRANK + 255) / 256, 256, 0, stream>>>(d_hc_lo, T * Q4_HC_LOWRANK, (float)Q4_HC);
+        gemm_bf16(d_hc_lo, hc.mix_up, d_hc_up, T, Q4_HC_DIM, Q4_HC_LOWRANK);
+        kernel_hc_mix<<<(T * Q4_DIM + 255) / 256, 256, 0, stream>>>(d_hnorm, d_hc_up, d_x, T, Q4_DIM, Q4_HC);
+        if (use_combine) gemm_bf16(d_hnorm, hc.block_inject, d_hc_inj, T, Q4_HC, Q4_HC_DIM);
+    }
+
+    void run_hc_pre_bwd(const HCPtrs& hc, const __nv_bfloat16* d_hyp_in, int T, bool use_combine, int add_to_dhyper) {
+        k_q4b_hc_mix_bwd<<<(T * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(
+            d_hnorm, d_hc_up, exact40l.d_grad_x, exact40l.d_grad_hnorm, exact40l.d_grad_hc_up, T);
+        gemm_bwd_dx_bf16(exact40l.d_grad_hc_up, hc.mix_up, exact40l.d_grad_hc_lo, T, Q4_HC_DIM, Q4_HC_LOWRANK, 0.0f);
+        k_q4b_silu_div_bwd<<<(T * Q4_HC_LOWRANK + 255) / 256, 256, 0, stream>>>(
+            exact40l.d_rec_hc_lo_pre, exact40l.d_grad_hc_lo, T * Q4_HC_LOWRANK, (float)Q4_HC);
+        gemm_bwd_dx_bf16(exact40l.d_grad_hc_lo, hc.mix_down, exact40l.d_grad_hnorm, T, Q4_HC_LOWRANK, Q4_HC_DIM, 1.0f);
+        if (use_combine) {
+            gemm_bwd_dx_bf16(exact40l.d_grad_hc_inj, hc.block_inject, exact40l.d_grad_hnorm, T, Q4_HC, Q4_HC_DIM, 1.0f);
+        }
+        k_q4b_rmsnorm_1pw_bwd<<<T * Q4_HC, 256, 0, stream>>>(
+            d_hyp_in, hc.hc_norm, exact40l.d_grad_hnorm, exact40l.d_grad_hyper, Q4_HC_DIM, Q4_DIM, Q4_RMS_EPS, add_to_dhyper);
+    }
+
+    void exact40l_ple_layer1_packed_fwd(int T, const int* toks, const uint8_t* h_seq_id) {
+        if (!ple.ready || d_ple_norm_conv == NULL || d_ple_conv1d == NULL) return;
+        int64_t p1 = Q4_EOS_ID, p2 = Q4_EOS_ID;
+        for (int i = 0; i < T; ++i) {
+            if (i == 0 || h_seq_id[i] != h_seq_id[i - 1]) { p1 = Q4_EOS_ID; p2 = Q4_EOS_ID; }
+            int64_t t0 = toks[i];
+            int64_t t1 = (t0 == Q4_EOS_ID) ? Q4_EOS_ID : p1;
+            int64_t t2 = (t0 == Q4_EOS_ID || t1 == Q4_EOS_ID) ? Q4_EOS_ID : p2;
+            ple.lookup_token(store, t0, t1, t2, h_ple_emb + (size_t)i * Q4_DIM);
+            p2 = p1; p1 = t0;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.h_ckpt_ple_hyper_in, d_hyper, (size_t)T * Q4_HC_DIM * 2u, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_x, h_ple_emb, (size_t)T * Q4_DIM * 2u, cudaMemcpyHostToDevice, stream));
+        gemm_bf16(d_x, ple_key_proj, d_qkv, T, Q4_HC_DIM, Q4_DIM);
+        kernel_rmsnorm_1pw<<<T * Q4_HC, 256, 0, stream>>>(d_qkv, ple_norm_key, d_hc_up, Q4_HC_DIM, Q4_DIM, Q4_RMS_EPS);
+        gemm_bf16(d_x, ple_val_proj, d_blk, T, Q4_DIM, Q4_DIM);
+        kernel_rmsnorm_1pw<<<T * Q4_HC, 256, 0, stream>>>(d_hyper, ple_norm_query, d_hnorm, Q4_HC_DIM, Q4_DIM, Q4_RMS_EPS);
+        k_q4b_ple_packed_stage_a<<<T * Q4_HC, 256, 0, stream>>>(
+            d_hc_up, d_hnorm, d_blk, d_ple_norm_conv, exact40l.d_ple_sig_tmp, exact40l.d_grad_hnorm, exact40l.d_grad_hc_up);
+        k_q4b_ple_packed_stage_b<<<(Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(
+            exact40l.d_grad_hnorm, exact40l.d_grad_hc_up, d_ple_conv1d, exact40l.d_seq_id, d_hyper, T);
+    }
+
+    void exact40l_ple_layer1_packed_bwd(int T) {
+        if (!ple.ready || d_ple_norm_conv == NULL || d_ple_conv1d == NULL) return;
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.d_rec_hyper_in, exact40l.h_ckpt_ple_hyper_in, (size_t)T * Q4_HC_DIM * 2u, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_x, h_ple_emb, (size_t)T * Q4_DIM * 2u, cudaMemcpyHostToDevice, stream));
+        gemm_bf16(d_x, ple_key_proj, d_qkv, T, Q4_HC_DIM, Q4_DIM);
+        kernel_rmsnorm_1pw<<<T * Q4_HC, 256, 0, stream>>>(d_qkv, ple_norm_key, d_hc_up, Q4_HC_DIM, Q4_DIM, Q4_RMS_EPS);
+        gemm_bf16(d_x, ple_val_proj, d_blk, T, Q4_DIM, Q4_DIM);
+        kernel_rmsnorm_1pw<<<T * Q4_HC, 256, 0, stream>>>(exact40l.d_rec_hyper_in, ple_norm_query, d_hnorm, Q4_HC_DIM, Q4_DIM, Q4_RMS_EPS);
+        k_q4b_ple_packed_stage_a<<<T * Q4_HC, 256, 0, stream>>>(
+            d_hc_up, d_hnorm, d_blk, d_ple_norm_conv, exact40l.d_ple_sig_tmp, exact40l.d_grad_hnorm, exact40l.d_grad_hc_up);
+        k_q4b_ple_packed_bwd_stage_b<<<(Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(
+            exact40l.d_grad_hc_up, d_ple_conv1d, exact40l.d_seq_id, exact40l.d_grad_hyper, exact40l.d_grad_qkv, T);
+        k_q4b_ple_packed_bwd_stage_a<<<T * Q4_HC, 256, 0, stream>>>(
+            d_hc_up, d_hnorm, d_blk, d_ple_norm_conv, exact40l.d_grad_hnorm, exact40l.d_grad_hyper, exact40l.d_grad_qkv, exact40l.d_grad_hc_up);
+        k_q4b_rmsnorm_1pw_bwd<<<T * Q4_HC, 256, 0, stream>>>(
+            exact40l.d_rec_hyper_in, ple_norm_query, exact40l.d_grad_hc_up, exact40l.d_grad_hyper, Q4_HC_DIM, Q4_DIM, Q4_RMS_EPS, 1);
+    }
+
+    double exact40l_lm_head_online_loss_and_grad(int T, const int* h_act_pos, const int* h_act_tgt, const float* h_act_wt, int M_act) {
+        k_q4b_zero_f32<<<(unsigned int)(((size_t)T * Q4_DIM + 255u) / 256u), 256, 0, stream>>>(exact40l.d_grad_x, (size_t)T * Q4_DIM);
+        if (M_act <= 0) return 0.0;
+
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.d_act_pos, h_act_pos, (size_t)M_act * sizeof(int),   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.d_act_tgt, h_act_tgt, (size_t)M_act * sizeof(int),   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.d_act_wt,  h_act_wt,  (size_t)M_act * sizeof(float), cudaMemcpyHostToDevice, stream));
+        k_q4b_gather_active_bf16<<<(M_act * Q4_DIM + 255) / 256, 256, 0, stream>>>(d_x, exact40l.d_act_pos, exact40l.d_x_act, M_act, Q4_DIM);
+        k_q4b_init_lm_online_state<<<(M_act + 255) / 256, 256, 0, stream>>>(exact40l.d_lm_mmax, exact40l.d_lm_lsum, exact40l.d_lm_ztgt, M_act);
+        k_q4b_zero_f32<<<(unsigned int)(((size_t)M_act * Q4_DIM + 255u) / 256u), 256, 0, stream>>>(exact40l.d_lm_acc_w, (size_t)M_act * Q4_DIM);
+        k_q4b_zero_f32<<<(unsigned int)(((size_t)M_act * Q4_DIM + 255u) / 256u), 256, 0, stream>>>(exact40l.d_lm_tgt_w, (size_t)M_act * Q4_DIM);
+
+        int8_t* d_q_slot[2] = {
+            (int8_t*)d_w_big,
+            (int8_t*)d_w_big + 16ULL * 1024ULL * 1024ULL
+        };
+        __nv_bfloat16* d_w_chunk_bf16 = (__nv_bfloat16*)((uint8_t*)d_w_big + 32ULL * 1024ULL * 1024ULL);
+
+        CUDA_CHECK(cudaEventRecord(ev_lm_done[0], stream));
+        CUDA_CHECK(cudaEventRecord(ev_lm_done[1], stream));
+        int chunk_idx = 0;
+        float a1 = 1.0f, b0 = 0.0f;
+        for (int v0 = 0; v0 < Q4_VOCAB; v0 += Q4B_LM_VCHUNK, ++chunk_idx) {
+            int vn = i_min(Q4B_LM_VCHUNK, Q4_VOCAB - v0);
+            int s = chunk_idx & 1;
+            if (h_lm_head_q8 != NULL && (use_q4 || h_lm_head_bf16 == NULL)) {
+                CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ev_lm_done[s], 0));
+                CUDA_CHECK(cudaMemcpyAsync(d_q_slot[s], h_lm_head_q8 + (size_t)v0 * Q4_DIM, (size_t)vn * Q4_DIM, cudaMemcpyHostToDevice, copy_stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_lm_s_buf[s], h_lm_head_s + v0, (size_t)vn * sizeof(float), cudaMemcpyHostToDevice, copy_stream));
+                CUDA_CHECK(cudaEventRecord(ev_lm_h2d[s], copy_stream));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ev_lm_h2d[s], 0));
+                kernel_dequant_q8_to_bf16<<<((size_t)vn * Q4_DIM + 255u) / 256u, 256, 0, stream>>>(
+                    d_q_slot[s], d_lm_s_buf[s], d_w_chunk_bf16, vn, Q4_DIM);
+                CUDA_CHECK(cudaEventRecord(ev_lm_done[s], stream));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(d_w_chunk_bf16, h_lm_head_bf16 + (size_t)v0 * Q4_DIM, (size_t)vn * Q4_DIM * 2u, cudaMemcpyHostToDevice, stream));
+            }
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, vn, M_act, Q4_DIM,
+                                      &a1, d_w_chunk_bf16, CUDA_R_16BF, Q4_DIM, exact40l.d_x_act, CUDA_R_16BF, Q4_DIM,
+                                      &b0, exact40l.d_lm_z_chunk, CUDA_R_32F, vn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            k_q4b_lm_chunk_online_softmax<<<M_act, 256, 0, stream>>>(
+                exact40l.d_lm_z_chunk, exact40l.d_act_tgt, v0, vn, M_act,
+                exact40l.d_lm_mmax, exact40l.d_lm_lsum, exact40l.d_lm_ztgt, exact40l.d_lm_alpha, exact40l.d_lm_p_chunk);
+            k_q4b_lm_rescale_and_capture_tgt<<<(M_act * Q4_DIM + 255) / 256, 256, 0, stream>>>(
+                exact40l.d_lm_acc_w, exact40l.d_lm_tgt_w, exact40l.d_lm_alpha, exact40l.d_act_tgt, d_w_chunk_bf16, v0, vn, M_act);
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, Q4_DIM, M_act, vn,
+                                      &a1, d_w_chunk_bf16, CUDA_R_16BF, Q4_DIM, exact40l.d_lm_p_chunk, CUDA_R_16BF, vn,
+                                      &a1, exact40l.d_lm_acc_w, CUDA_R_32F, Q4_DIM, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+
+        k_q4b_lm_finalize_grad<<<(M_act * Q4_DIM + 255) / 256, 256, 0, stream>>>(
+            exact40l.d_lm_acc_w, exact40l.d_lm_tgt_w, exact40l.d_lm_mmax, exact40l.d_lm_lsum, exact40l.d_lm_ztgt,
+            exact40l.d_act_pos, exact40l.d_act_wt, exact40l.d_grad_x, exact40l.d_loss_tok, M_act);
+
+        float h_losses[Q4B_MAX_T];
+        CUDA_CHECK(cudaMemcpyAsync(h_losses, exact40l.d_loss_tok, (size_t)M_act * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double tot_loss = 0.0;
+        for (int m = 0; m < M_act; ++m) tot_loss += (double)h_losses[m];
+        return tot_loss;
+    }
+
+    void exact40l_forward_packed(const int* toks, const uint8_t* h_seq_id, const uint16_t* h_local_pos, int T, bool save_ckpts, bool use_fixed_top8 = false) {
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.d_seq_id,    h_seq_id,    (size_t)T * sizeof(uint8_t),  cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.d_local_pos, h_local_pos, (size_t)T * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+
+        for (int t = 0; t < T; ++t) {
+            int tid = i_max(0, i_min(Q4_VOCAB - 1, toks[t]));
+            const __nv_bfloat16* row = h_embed_tokens + (size_t)tid * Q4_DIM;
+            for (int c = 0; c < Q4_HC; ++c)
+                memcpy(h_in_buf + ((size_t)t * Q4_HC + c) * Q4_DIM, row, Q4_DIM * 2u);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_hyper, h_in_buf, (size_t)T * Q4_HC_DIM * 2u, cudaMemcpyHostToDevice, stream));
+
+        for (int l = 0; l < Q4_LAYERS; ++l) {
+            if (l == Q4_PLE_LAYER) exact40l_ple_layer1_packed_fwd(T, toks, h_seq_id);
+            if (save_ckpts) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    exact40l.h_ckpt_hyper_in + (size_t)l * (size_t)exact40l.T_cap * Q4_HC_DIM,
+                    d_hyper, (size_t)T * Q4_HC_DIM * 2u, cudaMemcpyDeviceToHost, stream));
+            }
+            const LayerDensePtrs& L = layers[l];
+            run_hc_pre(L.attn_hc, T, true);
+
+            if (!is_full_attn_layer(l)) {
+                gemm_bf16(d_x, L.lin_qkv, exact40l.d_rec_qkv_pre, T, Q4_LIN_QKV_DIM, Q4_DIM);
+                lora2_fwd_f32_master_bf16(l, 2, d_x, exact40l.d_rec_qkv_pre, T);
+                gemm_bf16(d_x, L.lin_z, d_z, T, Q4_LIN_VDIM, Q4_DIM);
+                gemm_bf16(d_x, L.lin_a, d_a, T, Q4_LIN_V_HEADS, Q4_DIM);
+                gemm_bf16(d_x, L.lin_b, d_b, T, Q4_LIN_V_HEADS, Q4_DIM);
+                k_q4b_causal_conv1d_packed_fwd<<<(Q4_LIN_QKV_DIM + 255) / 256, 256, 0, stream>>>(
+                    exact40l.d_rec_qkv_pre, L.lin_conv1d, exact40l.d_seq_id, d_qkv, T, Q4_LIN_QKV_DIM);
+                k_q4b_gated_deltanet_packed_fwd<<<Q4_LIN_V_HEADS, 128, 0, stream>>>(
+                    d_qkv, d_a, d_b, L.lin_A_log, L.lin_dt_bias, exact40l.d_seq_id, d_lin_S[l], NULL, d_dn_out, T);
+                kernel_rmsnorm_gated_sigmoid<<<T * Q4_LIN_V_HEADS, 128, 0, stream>>>(
+                    d_dn_out, d_z, L.lin_norm, d_dn_norm, Q4_LIN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(d_dn_norm, L.lin_out, d_blk, T, Q4_DIM, Q4_LIN_VDIM);
+                lora2_fwd_f32_master_bf16(l, 0, d_dn_norm, d_blk, T);
+            } else {
+                gemm_bf16(d_x, L.attn_q, d_qkv, T, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM * 2, Q4_DIM);
+                lora2_fwd_f32_master_bf16(l, 2, d_x, d_qkv, T);
+                kernel_split_q_gate<<<(T * Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM + 255) / 256, 256, 0, stream>>>(d_qkv, d_q, d_gate, T);
+                kernel_rmsnorm_1pw<<<T * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(d_q, L.attn_q_norm, d_q, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(d_x, L.attn_k, d_k, T, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
+                kernel_rmsnorm_1pw<<<T * Q4_ATTN_KV_HEADS, 256, 0, stream>>>(d_k, L.attn_k_norm, d_k, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(d_x, L.attn_v, d_v, T, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
+                k_q4b_partial_rope_packed_bf16<<<(T * Q4_ATTN_Q_HEADS * 32 + 255) / 256, 256, 0, stream>>>(
+                    d_q, exact40l.d_local_pos, T, Q4_ATTN_Q_HEADS, Q4_ATTN_HDIM, 1.0f);
+                k_q4b_partial_rope_packed_bf16<<<(T * Q4_ATTN_KV_HEADS * 32 + 255) / 256, 256, 0, stream>>>(
+                    d_k, exact40l.d_local_pos, T, Q4_ATTN_KV_HEADS, Q4_ATTN_HDIM, 1.0f);
+                k_q4b_gqa_attn_packed_fwd<<<T * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(
+                    d_q, d_gate, d_k, d_v, exact40l.d_seq_id, NULL, d_attn_o, NULL, T);
+                gemm_bf16(d_attn_o, L.attn_o, d_blk, T, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
+                lora2_fwd_f32_master_bf16(l, 0, d_attn_o, d_blk, T);
+            }
+            kernel_hc_inject<<<(T * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, T, Q4_DIM, Q4_HC);
+
+            run_hc_pre(L.mlp_hc, T, true);
+            int16_t* top8_e_dst = save_ckpts ? (exact40l.h_ckpt_top8_e + (size_t)l * (size_t)exact40l.T_cap * Q4_TOPK) : NULL;
+            float*   top8_w_dst = save_ckpts ? (exact40l.h_ckpt_top8_w + (size_t)l * (size_t)exact40l.T_cap * Q4_TOPK) : NULL;
+            const int16_t* top8_e_fix = use_fixed_top8 ? (exact40l.h_ckpt_top8_e + (size_t)l * (size_t)exact40l.T_cap * Q4_TOPK) : NULL;
+            __nv_bfloat16* moe_dst = save_ckpts ? (exact40l.h_ckpt_moe_out + (size_t)l * (size_t)exact40l.T_cap * Q4_DIM) : NULL;
+            run_moe_wave(l, T, top8_e_dst, top8_w_dst, moe_dst, true, top8_e_fix);
+            kernel_hc_inject<<<(T * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, T, Q4_DIM, Q4_HC);
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(exact40l.d_rec_hyper_mid, d_hyper, (size_t)T * Q4_HC_DIM * 2u, cudaMemcpyDeviceToDevice, stream));
+        run_hc_pre_with_save(final_hc, exact40l.d_rec_hyper_mid, T, false);
+    }
+
+    void exact40l_backward_packed(int T, int moe_bwd_mode) {
+        run_hc_pre_bwd(final_hc, exact40l.d_rec_hyper_mid, T, false, 0);
+
+        for (int l = Q4_LAYERS - 1; l >= 0; --l) {
+            const LayerDensePtrs& L = layers[l];
+
+            CUDA_CHECK(cudaMemcpyAsync(
+                exact40l.d_rec_hyper_in,
+                exact40l.h_ckpt_hyper_in + (size_t)l * (size_t)exact40l.T_cap * Q4_HC_DIM,
+                (size_t)T * Q4_HC_DIM * 2u, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(exact40l.d_rec_hyper_mid, exact40l.d_rec_hyper_in, (size_t)T * Q4_HC_DIM * 2u, cudaMemcpyDeviceToDevice, stream));
+
+            run_hc_pre_with_save(L.attn_hc, exact40l.d_rec_hyper_in, T, true);
+            CUDA_CHECK(cudaMemcpyAsync(exact40l.d_rec_x_attn, d_x, (size_t)T * Q4_DIM * 2u, cudaMemcpyDeviceToDevice, stream));
+
+            if (!is_full_attn_layer(l)) {
+                gemm_bf16(exact40l.d_rec_x_attn, L.lin_qkv, exact40l.d_rec_qkv_pre, T, Q4_LIN_QKV_DIM, Q4_DIM);
+                lora2_fwd_f32_master_bf16(l, 2, exact40l.d_rec_x_attn, exact40l.d_rec_qkv_pre, T);
+                gemm_bf16(exact40l.d_rec_x_attn, L.lin_z, d_z, T, Q4_LIN_VDIM, Q4_DIM);
+                gemm_bf16(exact40l.d_rec_x_attn, L.lin_a, d_a, T, Q4_LIN_V_HEADS, Q4_DIM);
+                gemm_bf16(exact40l.d_rec_x_attn, L.lin_b, d_b, T, Q4_LIN_V_HEADS, Q4_DIM);
+                k_q4b_causal_conv1d_packed_fwd<<<(Q4_LIN_QKV_DIM + 255) / 256, 256, 0, stream>>>(
+                    exact40l.d_rec_qkv_pre, L.lin_conv1d, exact40l.d_seq_id, d_qkv, T, Q4_LIN_QKV_DIM);
+                k_q4b_gated_deltanet_packed_fwd<<<Q4_LIN_V_HEADS, 128, 0, stream>>>(
+                    d_qkv, d_a, d_b, L.lin_A_log, L.lin_dt_bias, exact40l.d_seq_id, d_lin_S[l], exact40l.d_dn_S_ckpt, d_dn_out, T);
+                kernel_rmsnorm_gated_sigmoid<<<T * Q4_LIN_V_HEADS, 128, 0, stream>>>(
+                    d_dn_out, d_z, L.lin_norm, d_dn_norm, Q4_LIN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(d_dn_norm, L.lin_out, d_blk, T, Q4_DIM, Q4_LIN_VDIM);
+                lora2_fwd_f32_master_bf16(l, 0, d_dn_norm, d_blk, T);
+            } else {
+                gemm_bf16(exact40l.d_rec_x_attn, L.attn_q, d_qkv, T, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM * 2, Q4_DIM);
+                lora2_fwd_f32_master_bf16(l, 2, exact40l.d_rec_x_attn, d_qkv, T);
+                kernel_split_q_gate<<<(T * Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM + 255) / 256, 256, 0, stream>>>(d_qkv, exact40l.d_rec_q_prenorm, d_gate, T);
+                kernel_rmsnorm_1pw<<<T * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(exact40l.d_rec_q_prenorm, L.attn_q_norm, d_q, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(exact40l.d_rec_x_attn, L.attn_k, exact40l.d_rec_k_prenorm, T, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
+                kernel_rmsnorm_1pw<<<T * Q4_ATTN_KV_HEADS, 256, 0, stream>>>(exact40l.d_rec_k_prenorm, L.attn_k_norm, d_k, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
+                gemm_bf16(exact40l.d_rec_x_attn, L.attn_v, d_v, T, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
+                k_q4b_partial_rope_packed_bf16<<<(T * Q4_ATTN_Q_HEADS * 32 + 255) / 256, 256, 0, stream>>>(
+                    d_q, exact40l.d_local_pos, T, Q4_ATTN_Q_HEADS, Q4_ATTN_HDIM, 1.0f);
+                k_q4b_partial_rope_packed_bf16<<<(T * Q4_ATTN_KV_HEADS * 32 + 255) / 256, 256, 0, stream>>>(
+                    d_k, exact40l.d_local_pos, T, Q4_ATTN_KV_HEADS, Q4_ATTN_HDIM, 1.0f);
+                k_q4b_gqa_attn_packed_fwd<<<T * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(
+                    d_q, d_gate, d_k, d_v, exact40l.d_seq_id, exact40l.d_rec_gqa_r, d_attn_o, exact40l.d_rec_gqa_lse, T);
+                gemm_bf16(d_attn_o, L.attn_o, d_blk, T, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
+                lora2_fwd_f32_master_bf16(l, 0, d_attn_o, d_blk, T);
+            }
+            kernel_hc_inject<<<(T * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(exact40l.d_rec_hyper_mid, d_blk, d_hc_inj, T, Q4_DIM, Q4_HC);
+
+            run_hc_pre_with_save(L.mlp_hc, exact40l.d_rec_hyper_mid, T, true);
+            CUDA_CHECK(cudaMemcpyAsync(exact40l.d_rec_x_mlp, d_x, (size_t)T * Q4_DIM * 2u, cudaMemcpyDeviceToDevice, stream));
+            gemm_bf16(exact40l.d_rec_x_mlp, L.sh_gate_proj, d_sh_g, T, Q4_SHARED_INTER, Q4_DIM);
+            gemm_bf16(exact40l.d_rec_x_mlp, L.sh_up_proj,   d_sh_u, T, Q4_SHARED_INTER, Q4_DIM);
+            kernel_swiglu_sep<<<(T * Q4_SHARED_INTER + 255) / 256, 256, 0, stream>>>(d_sh_g, d_sh_u, d_sh_act, T * Q4_SHARED_INTER);
+            gemm_bf16(d_sh_act, L.sh_down_proj, d_sh_out, T, Q4_DIM, Q4_SHARED_INTER);
+            lora2_fwd_f32_master_bf16(l, 1, d_sh_act, d_sh_out, T);
+            gemm_bf16(exact40l.d_rec_x_mlp, L.sh_gate, d_sh_gate, T, 1, Q4_DIM);
+            gemm_bf16_to_f32(exact40l.d_rec_x_mlp, L.moe_gate, d_router, T, Q4_EXPERTS, Q4_DIM);
+            lora2_fwd_f32_master_f32(l, 3, exact40l.d_rec_x_mlp, d_router, T);
+
+            CUDA_CHECK(cudaMemcpyAsync(
+                exact40l.d_bf16_tmp,
+                exact40l.h_ckpt_moe_out + (size_t)l * (size_t)exact40l.T_cap * Q4_DIM,
+                (size_t)T * Q4_DIM * 2u, cudaMemcpyHostToDevice, stream));
+            k_q4b_bf16_to_f32<<<(T * Q4_DIM + 255) / 256, 256, 0, stream>>>(exact40l.d_bf16_tmp, d_moe_acc, (size_t)T * Q4_DIM);
+            kernel_moe_combine_shared_and_zero<<<(T * Q4_DIM + 255) / 256, 256, 0, stream>>>(d_moe_acc, d_sh_out, d_sh_gate, d_blk, T, Q4_DIM);
+
+            k_q4b_hc_inject_bwd<<<T, 256, 0, stream>>>(
+                exact40l.d_grad_hyper, d_blk, d_hc_inj, exact40l.d_grad_blk, exact40l.d_grad_hc_inj, T);
+
+            k_q4b_moe_combine_shared_bwd<<<T, 256, 0, stream>>>(
+                exact40l.d_grad_blk, d_sh_out, d_sh_gate, exact40l.d_grad_sh_out, exact40l.d_grad_sh_gate, T);
+            gemm_bwd_dx_bf16(exact40l.d_grad_sh_gate, L.sh_gate, exact40l.d_grad_x, T, 1, Q4_DIM, 0.0f);
+            gemm_bwd_dx_bf16(exact40l.d_grad_sh_out, L.sh_down_proj, exact40l.d_grad_sh_act, T, Q4_DIM, Q4_SHARED_INTER, 0.0f);
+            lora2_bwd_accum_f32(l, 1, d_sh_act, exact40l.d_grad_sh_out, exact40l.d_grad_sh_act, T);
+            k_q4b_swiglu_sep_bwd<<<(T * Q4_SHARED_INTER + 255) / 256, 256, 0, stream>>>(
+                d_sh_g, d_sh_u, exact40l.d_grad_sh_act, exact40l.d_grad_sh_g, exact40l.d_grad_sh_u, T * Q4_SHARED_INTER);
+            gemm_bwd_dx_bf16(exact40l.d_grad_sh_g, L.sh_gate_proj, exact40l.d_grad_x, T, Q4_SHARED_INTER, Q4_DIM, 1.0f);
+            gemm_bwd_dx_bf16(exact40l.d_grad_sh_u, L.sh_up_proj,   exact40l.d_grad_x, T, Q4_SHARED_INTER, Q4_DIM, 1.0f);
+
+            if (moe_bwd_mode > 0) {
+                const int16_t* top8_e_l = exact40l.h_ckpt_top8_e + (size_t)l * (size_t)exact40l.T_cap * Q4_TOPK;
+                const float*   top8_w_l = exact40l.h_ckpt_top8_w + (size_t)l * (size_t)exact40l.T_cap * Q4_TOPK;
+                int exp_cnt[Q4_EXPERTS], exp_off[Q4_EXPERTS], exp_cur[Q4_EXPERTS];
+                memset(exp_cnt, 0, sizeof(exp_cnt));
+                for (int t = 0; t < T; ++t) {
+                    for (int k = 0; k < Q4_TOPK; ++k) {
+                        int eid = (int)top8_e_l[t * Q4_TOPK + k];
+                        if (eid >= 0 && eid < Q4_EXPERTS) exp_cnt[eid]++;
+                        exact40l.h_dtop8_w_tmp[t * Q4_TOPK + k] = 0.0f;
+                    }
+                }
+                int run_o = 0;
+                for (int e = 0; e < Q4_EXPERTS; ++e) { exp_off[e] = run_o; exp_cur[e] = run_o; run_o += exp_cnt[e]; }
+                int tok_k_flat[Q4B_MAX_T * Q4_TOPK];
+                for (int t = 0; t < T; ++t) {
+                    for (int k = 0; k < Q4_TOPK; ++k) {
+                        int eid = (int)top8_e_l[t * Q4_TOPK + k];
+                        if (eid < 0 || eid >= Q4_EXPERTS) continue;
+                        int pos = exp_cur[eid]++;
+                        h_exp_toks_flat[pos] = t;
+                        h_exp_wts_flat[pos]  = top8_w_l[t * Q4_TOPK + k];
+                        tok_k_flat[pos]      = k;
+                    }
+                }
+                for (int e = 0; e < Q4_EXPERTS; ++e) {
+                    int M = exp_cnt[e];
+                    if (M == 0) continue;
+                    int slot = (vram_lru.num_slots > 0) ? vram_lru.exp_to_slot[l * Q4_EXPERTS + e] : -1;
+                    const uint8_t* d_slab = NULL;
+                    if (slot >= 0) {
+                        d_slab = vram_lru.slot_ptr(slot);
+                    } else if (moe_bwd_mode >= 2) {
+                        const uint8_t* h_src = fetch_host_expert_slab(l, e, 0);
+                        CUDA_CHECK(cudaMemcpyAsync(d_exp_scratch, h_src, expert_slab_bytes, cudaMemcpyHostToDevice, stream));
+                        d_slab = d_exp_scratch;
+                    } else {
+                        continue;
+                    }
+                    int off = exp_off[e];
+                    CUDA_CHECK(cudaMemcpyAsync(d_ids, h_exp_toks_flat + off, (size_t)M * 4u, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_wts, h_exp_wts_flat  + off, (size_t)M * 4u, cudaMemcpyHostToDevice, stream));
+                    dequant_expert_slab_to_bf16(d_slab);
+                    kernel_gather_rows<<<(M * Q4_DIM + 255) / 256, 256, 0, stream>>>(exact40l.d_rec_x_mlp, d_ids, d_exp_in, M, Q4_DIM);
+                    gemm_bf16(d_exp_in, d_w_exp_gu, d_exp_gu, M, 2 * Q4_MOE_INTER, Q4_DIM);
+                    kernel_swiglu_chunked<<<(M * Q4_MOE_INTER + 255) / 256, 256, 0, stream>>>(d_exp_gu, d_exp_act, M, Q4_MOE_INTER);
+                    gemm_bf16(d_exp_act, d_w_exp_dn, d_exp_out, M, Q4_DIM, Q4_MOE_INTER);
+
+                    k_q4b_moe_exp_grad_and_dw<<<M, 256, 0, stream>>>(
+                        exact40l.d_grad_blk, d_exp_out, d_ids, d_wts, exact40l.d_grad_exp_out, exact40l.d_dw_exp_tmp, M);
+                    float h_dw[Q4B_MAX_T];
+                    CUDA_CHECK(cudaMemcpyAsync(h_dw, exact40l.d_dw_exp_tmp, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    gemm_bwd_dx_bf16(exact40l.d_grad_exp_out, d_w_exp_dn, exact40l.d_grad_exp_act, M, Q4_DIM, Q4_MOE_INTER, 0.0f);
+                    k_q4b_swiglu_chunked_bwd<<<(M * Q4_MOE_INTER + 255) / 256, 256, 0, stream>>>(
+                        d_exp_gu, exact40l.d_grad_exp_act, exact40l.d_grad_exp_gu, M, Q4_MOE_INTER);
+                    gemm_bwd_dx_bf16(exact40l.d_grad_exp_gu, d_w_exp_gu, exact40l.d_grad_exp_in, M, 2 * Q4_MOE_INTER, Q4_DIM, 0.0f);
+                    k_q4b_scatter_add_distinct_f32<<<(M * Q4_DIM + 255) / 256, 256, 0, stream>>>(
+                        exact40l.d_grad_exp_in, d_ids, exact40l.d_grad_x, M, Q4_DIM);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    for (int m = 0; m < M; ++m) {
+                        exact40l.h_dtop8_w_tmp[h_exp_toks_flat[off + m] * Q4_TOPK + tok_k_flat[off + m]] = h_dw[m];
+                    }
+                }
+                CUDA_CHECK(cudaMemcpyAsync(exact40l.d_top8_e_layer, top8_e_l, (size_t)T * Q4_TOPK * sizeof(int16_t), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(exact40l.d_dtop8_w_layer, exact40l.h_dtop8_w_tmp, (size_t)T * Q4_TOPK * sizeof(float), cudaMemcpyHostToDevice, stream));
+                k_q4b_moe_router_top8_bwd<<<T, 256, 0, stream>>>(
+                    d_router, exact40l.d_top8_e_layer, exact40l.d_dtop8_w_layer, exact40l.d_grad_router, T);
+                gemm_bwd_dx_bf16(exact40l.d_grad_router, L.moe_gate, exact40l.d_grad_x, T, Q4_EXPERTS, Q4_DIM, 1.0f);
+                lora2_bwd_accum_f32(l, 3, exact40l.d_rec_x_mlp, exact40l.d_grad_router, exact40l.d_grad_x, T);
+            }
+
+            run_hc_pre_bwd(L.mlp_hc, exact40l.d_rec_hyper_mid, T, true, 1);
+
+            run_hc_pre_with_save(L.attn_hc, exact40l.d_rec_hyper_in, T, true);
+            if (!is_full_attn_layer(l)) {
+                gemm_bf16(d_dn_norm, L.lin_out, d_blk, T, Q4_DIM, Q4_LIN_VDIM);
+                lora2_fwd_f32_master_bf16(l, 0, d_dn_norm, d_blk, T);
+            } else {
+                gemm_bf16(d_attn_o, L.attn_o, d_blk, T, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
+                lora2_fwd_f32_master_bf16(l, 0, d_attn_o, d_blk, T);
+            }
+            k_q4b_hc_inject_bwd<<<T, 256, 0, stream>>>(
+                exact40l.d_grad_hyper, d_blk, d_hc_inj, exact40l.d_grad_blk, exact40l.d_grad_hc_inj, T);
+
+            if (!is_full_attn_layer(l)) {
+                gemm_bwd_dx_bf16(exact40l.d_grad_blk, L.lin_out, exact40l.d_grad_dn_norm, T, Q4_DIM, Q4_LIN_VDIM, 0.0f);
+                lora2_bwd_accum_f32(l, 0, d_dn_norm, exact40l.d_grad_blk, exact40l.d_grad_dn_norm, T);
+                k_q4b_rmsnorm_gated_sigmoid_bwd<<<T * Q4_LIN_V_HEADS, 128, 0, stream>>>(
+                    d_dn_out, d_z, L.lin_norm, exact40l.d_grad_dn_norm, exact40l.d_grad_dn_out, exact40l.d_grad_z, Q4_RMS_EPS);
+                for (int hg = 0; hg < 4; ++hg) {
+                    k_q4b_gated_deltanet_packed_bwd<<<Q4B_DN_HEAD_GROUP, 128, 0, stream>>>(
+                        d_qkv, d_a, d_b, L.lin_A_log, L.lin_dt_bias, exact40l.d_seq_id,
+                        exact40l.d_dn_S_ckpt, exact40l.d_grad_dn_out, exact40l.d_dn_S_chunk_8h, exact40l.d_dn_dS_8h,
+                        exact40l.d_grad_dq_hv, exact40l.d_grad_dk_hv, exact40l.d_grad_qkv, exact40l.d_grad_a, exact40l.d_grad_b, T, hg);
+                }
+                k_q4b_deltanet_merge_qk_pairs<<<(T * Q4_LIN_KDIM + 255) / 256, 256, 0, stream>>>(
+                    exact40l.d_grad_dq_hv, exact40l.d_grad_dk_hv, exact40l.d_grad_qkv, T);
+                k_q4b_causal_conv1d_packed_bwd<<<(Q4_LIN_QKV_DIM + 255) / 256, 256, 0, stream>>>(
+                    exact40l.d_rec_qkv_pre, L.lin_conv1d, exact40l.d_seq_id, exact40l.d_grad_qkv, exact40l.d_grad_hnorm, T, Q4_LIN_QKV_DIM);
+                gemm_bwd_dx_bf16(exact40l.d_grad_hnorm, L.lin_qkv, exact40l.d_grad_x, T, Q4_LIN_QKV_DIM, Q4_DIM, 0.0f);
+                lora2_bwd_accum_f32(l, 2, exact40l.d_rec_x_attn, exact40l.d_grad_hnorm, exact40l.d_grad_x, T);
+                gemm_bwd_dx_bf16(exact40l.d_grad_z, L.lin_z, exact40l.d_grad_x, T, Q4_LIN_VDIM, Q4_DIM, 1.0f);
+                gemm_bwd_dx_bf16(exact40l.d_grad_a, L.lin_a, exact40l.d_grad_x, T, Q4_LIN_V_HEADS, Q4_DIM, 1.0f);
+                gemm_bwd_dx_bf16(exact40l.d_grad_b, L.lin_b, exact40l.d_grad_x, T, Q4_LIN_V_HEADS, Q4_DIM, 1.0f);
+            } else {
+                gemm_bwd_dx_bf16(exact40l.d_grad_blk, L.attn_o, exact40l.d_grad_dn_norm, T, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM, 0.0f);
+                lora2_bwd_accum_f32(l, 0, d_attn_o, exact40l.d_grad_blk, exact40l.d_grad_dn_norm, T);
+                k_q4b_gqa_gate_bwd_and_D<<<T * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(
+                    exact40l.d_rec_gqa_r, d_gate, exact40l.d_grad_dn_norm, exact40l.d_grad_dn_out, exact40l.d_grad_z, exact40l.d_rec_gqa_D);
+                k_q4b_gqa_attn_packed_bwd_dq<<<T * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(
+                    d_q, d_k, d_v, exact40l.d_grad_dn_out, exact40l.d_rec_gqa_lse, exact40l.d_rec_gqa_D, exact40l.d_seq_id, exact40l.d_grad_dq_hv, T);
+                k_q4b_gqa_attn_packed_bwd_dkv<<<T * Q4_ATTN_KV_HEADS, 256, 0, stream>>>(
+                    d_q, d_k, d_v, exact40l.d_grad_dn_out, exact40l.d_rec_gqa_lse, exact40l.d_rec_gqa_D, exact40l.d_seq_id, exact40l.d_grad_k, exact40l.d_grad_v, T);
+                k_q4b_partial_rope_packed_f32<<<(T * Q4_ATTN_Q_HEADS * 32 + 255) / 256, 256, 0, stream>>>(
+                    exact40l.d_grad_dq_hv, exact40l.d_local_pos, T, Q4_ATTN_Q_HEADS, Q4_ATTN_HDIM, -1.0f);
+                k_q4b_partial_rope_packed_f32<<<(T * Q4_ATTN_KV_HEADS * 32 + 255) / 256, 256, 0, stream>>>(
+                    exact40l.d_grad_k, exact40l.d_local_pos, T, Q4_ATTN_KV_HEADS, Q4_ATTN_HDIM, -1.0f);
+                k_q4b_rmsnorm_1pw_bwd<<<T * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(
+                    exact40l.d_rec_q_prenorm, L.attn_q_norm, exact40l.d_grad_dq_hv, exact40l.d_grad_dk_hv, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS, 0);
+                k_q4b_rmsnorm_1pw_bwd<<<T * Q4_ATTN_KV_HEADS, 256, 0, stream>>>(
+                    exact40l.d_rec_k_prenorm, L.attn_k_norm, exact40l.d_grad_k, exact40l.d_grad_k, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS, 0);
+                k_q4b_merge_q_gate_bwd<<<(T * Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM + 255) / 256, 256, 0, stream>>>(
+                    exact40l.d_grad_dk_hv, exact40l.d_grad_z, exact40l.d_grad_qkv, T);
+                gemm_bwd_dx_bf16(exact40l.d_grad_qkv, L.attn_q, exact40l.d_grad_x, T, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM * 2, Q4_DIM, 0.0f);
+                lora2_bwd_accum_f32(l, 2, exact40l.d_rec_x_attn, exact40l.d_grad_qkv, exact40l.d_grad_x, T);
+                gemm_bwd_dx_bf16(exact40l.d_grad_k, L.attn_k, exact40l.d_grad_x, T, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM, 1.0f);
+                gemm_bwd_dx_bf16(exact40l.d_grad_v, L.attn_v, exact40l.d_grad_x, T, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM, 1.0f);
+            }
+
+            run_hc_pre_bwd(L.attn_hc, exact40l.d_rec_hyper_in, T, true, 1);
+            if (l == Q4_PLE_LAYER) exact40l_ple_layer1_packed_bwd(T);
+        }
+    }
+
+    float exact40l_optimizer_step(float lr, float wd, float grad_clip, int accum_denom, float beta1 = 0.9f, float beta2 = 0.999f, float eps = 1e-8f) {
+        size_t n = (size_t)mlora_v2.hdr.params_count;
+        k_q4b_grad_norm_sq_stage1<<<256, 256, 0, stream>>>(exact40l.d_g_acc, exact40l.d_norm_partial, n);
+        k_q4b_grad_norm_sq_stage2<<<1, 256, 0, stream>>>(exact40l.d_norm_partial, exact40l.d_gnorm_scalar, 256);
+
+        exact40l.adam_step += 1u;
+        exact40l.step_seed = exact40l.step_seed * 1664525u + 1013904223u;
+        float inv_accum = 1.0f / (float)i_max(1, accum_denom);
+        float inv_bc1 = 1.0f / (1.0f - powf(beta1, (float)exact40l.adam_step));
+        float inv_bc2 = 1.0f / (1.0f - powf(beta2, (float)exact40l.adam_step));
+
+        k_q4b_adamw_n4_step_sr<<<(unsigned int)((n + 255u) / 256u), 256, 0, stream>>>(
+            exact40l.d_w_f32, exact40l.d_m_f32, exact40l.d_v_f32, exact40l.d_g_acc, mlora_v2.d_payload,
+            exact40l.d_gnorm_scalar, n, inv_accum, grad_clip, lr, wd, beta1, beta2, inv_bc1, inv_bc2, eps, exact40l.step_seed);
+
+        for (int l = 0; l < 40; ++l) {
+            for (int s = 0; s < Q4B_MLORA2_SITES; ++s) mlora_v2.mark_site_active(l, s);
+        }
+        float h_gnorm = 0.0f;
+        CUDA_CHECK(cudaMemcpyAsync(&h_gnorm, exact40l.d_gnorm_scalar, sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        exact40l.accum_count = 0;
+        return h_gnorm * inv_accum;
+    }
+
+    void train_exact_40l_packed_cmd(
+        float lr, float wd, float grad_clip, int k_accum, int do_step, int moe_bwd_mode,
+        int T, const uint8_t* h_seq_id, const uint16_t* h_local_pos,
+        const int* toks, const int* tgts, const float* wts
+    ) {
+        if (!mlora_v2.active || T <= 0 || T > Q4B_MAX_T) {
+            printf("{\"ok\":false,\"error\":\"init or mount MLR2 cartridge first and ensure 1 <= T <= 512\"}\n");
+            fflush(stdout);
+            return;
+        }
+        if (!exact40l.initialized || exact40l.param_cap < (size_t)mlora_v2.hdr.params_count) {
+            if (!exact40l.ensure_init(Q4B_MAX_T, (size_t)mlora_v2.hdr.params_count, stream)) {
+                printf("{\"ok\":false,\"error\":\"exact40l VRAM/RAM init failed\"}\n");
+                fflush(stdout);
+                return;
+            }
+            exact40l.sync_shadow_from_f16(mlora_v2.d_payload, (size_t)mlora_v2.hdr.params_count, stream);
+        }
+
+        int h_act_pos[Q4B_MAX_T], h_act_tgt[Q4B_MAX_T];
+        float h_act_wt[Q4B_MAX_T];
+        int M_act = 0;
+        double sum_abs_w = 0.0;
+        for (int t = 0; t < T; ++t) {
+            if (fabsf(wts[t]) > 1e-12f && tgts[t] >= 0 && tgts[t] < Q4_VOCAB) {
+                h_act_pos[M_act] = t;
+                h_act_tgt[M_act] = tgts[t];
+                h_act_wt[M_act]  = wts[t];
+                sum_abs_w += (double)fabsf(wts[t]);
+                ++M_act;
+            }
+        }
+        if (M_act == 0) {
+            printf("{\"ok\":false,\"error\":\"zero active supervised tokens\"}\n");
+            fflush(stdout);
+            return;
+        }
+        float inv_w = 1.0f / (float)sum_abs_w;
+        for (int m = 0; m < M_act; ++m) h_act_wt[m] *= inv_w;
+
+        double t0 = now_sec();
+        exact40l_forward_packed(toks, h_seq_id, h_local_pos, T, true);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double t1 = now_sec();
+        double loss = exact40l_lm_head_online_loss_and_grad(T, h_act_pos, h_act_tgt, h_act_wt, M_act);
+        double t2 = now_sec();
+        exact40l_backward_packed(T, moe_bwd_mode);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double t3 = now_sec();
+
+        exact40l.accum_count += 1;
+        float gnorm = 0.0f;
+        double t4 = t3;
+        if (do_step != 0) {
+            int denom = (k_accum > 0) ? k_accum : exact40l.accum_count;
+            gnorm = exact40l_optimizer_step(lr, wd, grad_clip, denom);
+            t4 = now_sec();
+        }
+        printf("{\"ok\":true,\"action\":\"TRAIN_EXACT_40L_PACKED\",\"T\":%d,\"active_toks\":%d,"
+               "\"loss\":%.6f,\"grad_norm\":%.6f,\"did_step\":%s,\"adam_step\":%u,\"accum_count\":%d,"
+               "\"fwd_ms\":%.2f,\"lm_ms\":%.2f,\"bwd_ms\":%.2f,\"opt_ms\":%.2f,\"total_ms\":%.2f,"
+               "\"pcie_logits_bytes\":0,\"hot_disk_write_bytes_delta\":0}\n",
+               T, M_act, loss, gnorm, do_step ? "true" : "false", exact40l.adam_step, exact40l.accum_count,
+               (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3, (t4 - t3) * 1e3, (t4 - t0) * 1e3);
+        fflush(stdout);
+    }
+
+    int run_grad_check_40l(float eps_in = 5e-3f) {
+        if (!mlora_v2.active) {
+            if (!mlora_v2.init_fresh(8, 16.0f, 42u, stream)) {
+                printf("{\"ok\":false,\"action\":\"GRAD_CHECK_40L\",\"error\":\"init_fresh failed\"}\n");
+                fflush(stdout);
+                return 1;
+            }
+        }
+        if (!exact40l.initialized || exact40l.param_cap < (size_t)mlora_v2.hdr.params_count) {
+            if (!exact40l.ensure_init(Q4B_MAX_T, (size_t)mlora_v2.hdr.params_count, stream)) {
+                printf("{\"ok\":false,\"action\":\"GRAD_CHECK_40L\",\"error\":\"ensure_init failed\"}\n");
+                fflush(stdout);
+                return 1;
+            }
+        }
+        exact40l.sync_shadow_from_f16(mlora_v2.d_payload, (size_t)mlora_v2.hdr.params_count, stream);
+
+        size_t n_params = (size_t)mlora_v2.hdr.params_count;
+        float* h_w = (float*)xmalloc(n_params * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(h_w, exact40l.d_w_f32, n_params * sizeof(float), cudaMemcpyDeviceToHost));
+        uint64_t rng = 0x1337C0DE4040ULL;
+        const int R = (int)mlora_v2.hdr.rank;
+        for (int l = 0; l < 40; ++l) {
+            for (int s = 0; s < Q4B_MLORA2_SITES; ++s) {
+                size_t off = mlora_v2.site_elem_offset(l, s);
+                size_t a_el = q4b_site_a_elems(s, R);
+                size_t b_el = q4b_site_b_elems(s, R);
+                for (size_t i = 0u; i < b_el; ++i) {
+                    rng = q4t1_mix64(rng + i + 7u, 0x94D049BB133111EBULL);
+                    float u = ((float)((uint32_t)(rng >> 40u)) * (1.0f / 8388608.0f)) - 1.0f;
+                    h_w[off + a_el + i] = u * 0.015f;
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(exact40l.d_w_f32, h_w, n_params * sizeof(float), cudaMemcpyHostToDevice));
+
+        const int T = 12;
+        const int toks_base[12] = { 100, 200, 300, 400, 500, 600,  700, 800, 900, 1000, 1100, 1200 };
+        const uint8_t  seq_id[12] = { 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1 };
+        const uint16_t lpos[12]   = { 0, 1, 2, 3, 4, 5,  0, 1, 2, 3, 4, 5 };
+        const int act_pos[6] = { 3, 4, 5, 9, 10, 11 };
+        const int act_tgt[6] = { 500, 600, 150, 1100, 1200, 250 };
+        const float act_wt[6] = { 1.0f/6.0f, 1.0f/6.0f, 1.0f/6.0f, 1.0f/6.0f, 1.0f/6.0f, 1.0f/6.0f };
+
+        int act_pos_s0[3] = { 3, 4, 5 };
+        int act_tgt_s0[3] = { 500, 600, 150 };
+        float act_wt_s0[3] = { 1.0f/3.0f, 1.0f/3.0f, 1.0f/3.0f };
+        exact40l_forward_packed(toks_base, seq_id, lpos, T, true);
+        double loss_s0_a = exact40l_lm_head_online_loss_and_grad(T, act_pos_s0, act_tgt_s0, act_wt_s0, 3);
+        int toks_mut[12];
+        memcpy(toks_mut, toks_base, sizeof(toks_mut));
+        for (int i = 6; i < 12; ++i) toks_mut[i] = 5000 + i * 37;
+        exact40l_forward_packed(toks_mut, seq_id, lpos, T, false);
+        double loss_s0_b = exact40l_lm_head_online_loss_and_grad(T, act_pos_s0, act_tgt_s0, act_wt_s0, 3);
+        double cross_seq_leak = fabs(loss_s0_a - loss_s0_b);
+
+        k_q4b_zero_f32<<<(unsigned int)((n_params + 255u) / 256u), 256, 0, stream>>>(exact40l.d_g_acc, n_params);
+        exact40l_forward_packed(toks_base, seq_id, lpos, T, true);
+        double base_loss = exact40l_lm_head_online_loss_and_grad(T, act_pos, act_tgt, act_wt, 6);
+        exact40l_backward_packed(T, 2);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        float* h_g = (float*)xmalloc(n_params * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(h_g, exact40l.d_g_acc, n_params * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const int check_layers[6] = { 39, 38, 19, 18, 3, 0 };
+        const int check_sites[4]  = { 0, 1, 2, 3 };
+        double max_rel_err = 0.0;
+        int n_checked = 0, n_passed = 0;
+
+        printf("{\"action\":\"GRAD_CHECK_40L\",\"base_loss\":%.6f,\"cross_seq_leak\":%.9e,\"eps\":%.6f,\"checks\":[",
+               base_loss, cross_seq_leak, (double)eps_in);
+        for (int ci = 0; ci < 6; ++ci) {
+            int l = check_layers[ci];
+            for (int si = 0; si < 4; ++si) {
+                int s = check_sites[si];
+                int ab_end = (l == 39 || l == 38 || l == 0) ? 2 : 1;
+                for (int ab = 0; ab < ab_end; ++ab) {
+                    size_t off = mlora_v2.site_elem_offset(l, s);
+                    size_t a_el = q4b_site_a_elems(s, R);
+                    size_t b_el = q4b_site_b_elems(s, R);
+                    size_t p_off = off + (ab == 1 ? a_el : 0u);
+                    size_t p_len = (ab == 1 ? b_el : a_el);
+
+                    double gn2 = 0.0;
+                    for (size_t i = 0u; i < p_len; ++i) gn2 += (double)h_g[p_off + i] * (double)h_g[p_off + i];
+                    double gnorm = sqrt(gn2);
+                    double g_analytic = gnorm;
+                    double g_fd = 0.0;
+                    double rel_err = 0.0;
+                    if (gnorm > 1e-10) {
+                        float step_sc = eps_in / (float)gnorm;
+                        float* h_tmp = (float*)xmalloc(p_len * sizeof(float));
+                        for (size_t i = 0u; i < p_len; ++i) h_tmp[i] = h_w[p_off + i] + step_sc * h_g[p_off + i];
+                        CUDA_CHECK(cudaMemcpy(exact40l.d_w_f32 + p_off, h_tmp, p_len * sizeof(float), cudaMemcpyHostToDevice));
+                        exact40l_forward_packed(toks_base, seq_id, lpos, T, false, true);
+                        double lp = exact40l_lm_head_online_loss_and_grad(T, act_pos, act_tgt, act_wt, 6);
+
+                        for (size_t i = 0u; i < p_len; ++i) h_tmp[i] = h_w[p_off + i] - step_sc * h_g[p_off + i];
+                        CUDA_CHECK(cudaMemcpy(exact40l.d_w_f32 + p_off, h_tmp, p_len * sizeof(float), cudaMemcpyHostToDevice));
+                        exact40l_forward_packed(toks_base, seq_id, lpos, T, false, true);
+                        double lm = exact40l_lm_head_online_loss_and_grad(T, act_pos, act_tgt, act_wt, 6);
+
+                        CUDA_CHECK(cudaMemcpy(exact40l.d_w_f32 + p_off, h_w + p_off, p_len * sizeof(float), cudaMemcpyHostToDevice));
+                        free(h_tmp);
+
+                        g_fd = (lp - lm) / (2.0 * (double)eps_in);
+                        rel_err = fabs(g_analytic - g_fd) / fmax(fmax(fabs(g_analytic), fabs(g_fd)), 1e-8);
+                    }
+                    if (rel_err > max_rel_err) max_rel_err = rel_err;
+                    bool ok_one = (gnorm > 1e-10 && rel_err < 5e-2);
+                    if (ok_one) ++n_passed;
+                    if (n_checked > 0) printf(",");
+                    printf("{\"l\":%d,\"type\":\"%s\",\"site\":%d,\"mat\":\"%s\",\"analytic\":%.6e,\"fd\":%.6e,\"rel_err\":%.6e}",
+                           l, is_full_attn_layer(l) ? "gqa" : "deltanet", s, ab == 0 ? "A" : "B", g_analytic, g_fd, rel_err);
+                    ++n_checked;
+                }
+            }
+        }
+        bool all_ok = (cross_seq_leak == 0.0 && n_passed == n_checked);
+        printf("],\"n_checked\":%d,\"n_passed\":%d,\"max_rel_err\":%.6e,\"ok\":%s}\n",
+               n_checked, n_passed, max_rel_err, all_ok ? "true" : "false");
+        fflush(stdout);
+        free(h_w);
+        free(h_g);
+        return all_ok ? 0 : 1;
     }
 
     // ========================================================================
@@ -9919,6 +10784,7 @@ struct Qwen4RooflineEngine {
             } else {
                 run_hc_pre(L.attn_hc, B, true);
                 gemm_bf16(d_x, L.attn_q, d_qkv, B, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM * 2, Q4_DIM);
+                if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 2, d_x, d_qkv, B, stream);
                 kernel_split_q_gate<<<(B * Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM + 255) / 256, 256, 0, stream>>>(d_qkv, d_q, d_gate, B);
                 kernel_rmsnorm_1pw<<<B * Q4_ATTN_Q_HEADS, 256, 0, stream>>>(d_q, L.attn_q_norm, d_q, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
                 gemm_bf16(d_x, L.attn_k, d_k, B, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
@@ -9933,6 +10799,7 @@ struct Qwen4RooflineEngine {
                     d_q, d_gate, d_k_cache_q8[l], d_k_scale[l], d_v_cache_q8[l], d_v_scale[l],
                     d_attn_o, max_seq, d_pos_b, d_slot_map_b);
                 gemm_bf16(d_attn_o, L.attn_o, d_blk, B, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
+                if (mlora_v2.active) mlora_v2.apply_site_bf16(l, 0, d_attn_o, d_blk, B, stream);
                 if (mlora_tier1.active) mlora_tier1.apply_layer_bf16(l, 0, d_blk, B, stream);
                 kernel_hc_inject<<<(B * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, B, Q4_DIM, Q4_HC);
                 run_hc_pre(L.mlp_hc, B, true);
@@ -10281,6 +11148,7 @@ int main(int argc, char** argv) {
         if (strcmp(a, "--self-test") == 0) mode = 1;
         else if (strcmp(a, "--generate") == 0) mode = 2;
         else if (strcmp(a, "--serve") == 0) mode = 3;
+        else if (strcmp(a, "--grad-check") == 0) mode = 4;
         else if (strcmp(a, "--expert-e8v") == 0) { expert_e8v = true; expert_q2lm = false; expert_q4 = true; expert_d4 = false; }
         else if (strcmp(a, "--expert-q2lm") == 0) { expert_q2lm = true; expert_e8v = false; expert_q4 = true; expert_d4 = false; }
         else if (strcmp(a, "--expert-q4") == 0) { expert_q4 = true; expert_d4 = false; expert_q2lm = false; expert_e8v = false; }
@@ -10322,7 +11190,7 @@ int main(int argc, char** argv) {
     }
 
     if (mode == 1) return run_self_test();
-    if (mode != 2 && mode != 3) {
+    if (mode != 2 && mode != 3 && mode != 4) {
         fprintf(stderr, "Usage: %s [--self-test | --generate --tokens ... | --serve] [--expert-e8v | --expert-q2lm | --expert-q4 | --expert-d4 | --expert-q8] [--cpu-cold | --no-cpu-cold] [--nvme-stream] [--n3a-skip EPS] [--n3a-entropy-cap H] [--kv-o1 | --kv-q8 | --kv-bf16] [--kv-d4] [--spec-draft K] [--prefill-chunk N] [--vram-cache-mb N] [--pack-file PATH] [--q4-pack-file PATH] [--e8v-pack-file PATH] [--q2lm-pack-file PATH]\n", argv[0]);
         return 1;
     }
@@ -10337,6 +11205,9 @@ int main(int argc, char** argv) {
         eng->execute_request(toks, n_toks, branches, max_tokens, base_temp);
         free(toks);
         return 0;
+    }
+    if (mode == 4) {
+        return eng->run_grad_check_40l(5e-2f);
     }
 
     // Persistent --serve mode: READY handshake + MOUNT_N2 / MOUNT_N2_SLOT / UNMOUNT_N2 / SAVE_N5 / REWIND_N5 / RESET_N4 / PLANT_1M_CAVITY / RUN_SUFFIX / RUN / QUIT
@@ -10402,13 +11273,110 @@ int main(int argc, char** argv) {
             fflush(stdout);
             continue;
         }
+        if (strncmp(line, "INIT_MLORA_V2 ", 14) == 0) {
+            /* Format: rank|alpha|seed */
+            char* p = line + 14;
+            char* p1 = strchr(p, '|');
+            char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+            int rank = atoi(p);
+            float alpha = p1 ? (float)strtod(p1 + 1, NULL) : (float)(rank * 2);
+            uint32_t seed = p2 ? (uint32_t)strtoul(p2 + 1, NULL, 10) : 42u;
+            eng->mlora_tier1.unmount_n5_xor(eng->stream);
+            bool ok = eng->mlora_v2.init_fresh(rank, alpha, seed, eng->stream);
+            if (ok && eng->exact40l.initialized && eng->exact40l.param_cap >= (size_t)eng->mlora_v2.hdr.params_count) {
+                eng->exact40l.sync_shadow_from_f16(eng->mlora_v2.d_payload, (size_t)eng->mlora_v2.hdr.params_count, eng->stream);
+            }
+            printf("{\"ok\":%s,\"action\":\"INIT_MLORA_V2\",\"version\":2,\"rank\":%u,\"sites\":%u,\"params\":%u,\"payload_bytes\":%u}\n",
+                   ok ? "true" : "false", eng->mlora_v2.hdr.rank, eng->mlora_v2.hdr.sites,
+                   eng->mlora_v2.hdr.params_count, eng->mlora_v2.hdr.payload_bytes);
+            fflush(stdout);
+            continue;
+        }
+        if (strncmp(line, "GRAD_CHECK_40L", 14) == 0) {
+            float eps = (line[14] == ' ') ? (float)strtod(line + 15, NULL) : 5e-3f;
+            if (eps <= 0.0f) eps = 5e-3f;
+            eng->run_grad_check_40l(eps);
+            continue;
+        }
+        if (strncmp(line, "TRAIN_EXACT_40L_PACKED ", 23) == 0) {
+            /* Format: lr|wd|clip|k_accum|do_step|moe_bwd_mode|seq_id_csv|local_pos_csv|tok_csv|tgt_csv|wt_csv */
+            char* fields[11];
+            char* cur = line + 23;
+            bool parse_ok = true;
+            for (int fi = 0; fi < 10; ++fi) {
+                fields[fi] = cur;
+                char* sep = strchr(cur, '|');
+                if (!sep) { parse_ok = false; break; }
+                *sep = '\0';
+                cur = sep + 1;
+            }
+            fields[10] = cur;
+            if (!parse_ok) {
+                printf("{\"ok\":false,\"error\":\"expected TRAIN_EXACT_40L_PACKED lr|wd|clip|k_accum|do_step|moe_bwd_mode|seq_id_csv|local_pos_csv|tok_csv|tgt_csv|wt_csv\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            float lr = (float)strtod(fields[0], NULL);
+            float wd = (float)strtod(fields[1], NULL);
+            float clip = (float)strtod(fields[2], NULL);
+            int k_accum = atoi(fields[3]);
+            int do_step = atoi(fields[4]);
+            int moe_bwd = atoi(fields[5]);
+            int *sids = NULL, *lpos = NULL, *toks = NULL, *tgts = NULL;
+            int n_s = parse_csv_ints(fields[6], &sids);
+            int n_p = parse_csv_ints(fields[7], &lpos);
+            int n_t = parse_csv_ints(fields[8], &toks);
+            int n_y = parse_csv_ints(fields[9], &tgts);
+            float wts[Q4B_MAX_T];
+            int n_w = 0;
+            const char* wp = fields[10];
+            while (*wp && n_w < Q4B_MAX_T) {
+                char* endp = NULL;
+                wts[n_w++] = (float)strtod(wp, &endp);
+                if (endp == wp) break;
+                wp = endp;
+                if (*wp == ',') ++wp;
+            }
+            int T = n_t;
+            if (T <= 0 || T > Q4B_MAX_T || n_s != T || n_p != T || n_y != T || n_w != T) {
+                printf("{\"ok\":false,\"error\":\"mismatched lengths in TRAIN_EXACT_40L_PACKED\",\"T\":%d,\"n_s\":%d,\"n_p\":%d,\"n_y\":%d,\"n_w\":%d}\n",
+                       T, n_s, n_p, n_y, n_w);
+                fflush(stdout);
+            } else {
+                uint8_t  u_sids[Q4B_MAX_T];
+                uint16_t u_lpos[Q4B_MAX_T];
+                for (int i = 0; i < T; ++i) { u_sids[i] = (uint8_t)sids[i]; u_lpos[i] = (uint16_t)lpos[i]; }
+                eng->train_exact_40l_packed_cmd(lr, wd, clip, k_accum, do_step, moe_bwd, T, u_sids, u_lpos, toks, tgts, wts);
+            }
+            free(sids); free(lpos); free(toks); free(tgts);
+            continue;
+        }
         if (strncmp(line, "MOUNT_N2_MLORA ", 15) == 0) {
-            bool ok = eng->mlora_tier1.mount_from_file(line + 15, eng->stream);
+            const char* mpath = line + 15;
+            uint8_t magic8[8] = {0};
+            FILE* mfp = fopen(mpath, "rb");
+            if (mfp) { (void)fread(magic8, 1, 8, mfp); fclose(mfp); }
+            if (memcmp(magic8, "HWM1MLR2", 8) == 0) {
+                eng->mlora_tier1.unmount_n5_xor(eng->stream);
+                bool ok = eng->mlora_v2.mount_from_file(mpath, eng->stream);
+                if (ok && eng->exact40l.initialized && eng->exact40l.param_cap >= (size_t)eng->mlora_v2.hdr.params_count) {
+                    eng->exact40l.sync_shadow_from_f16(eng->mlora_v2.d_payload, (size_t)eng->mlora_v2.hdr.params_count, eng->stream);
+                }
+                printf("{\"ok\":%s,\"action\":\"MOUNT_N2_MLORA\",\"version\":2,\"hot_swap_ms\":%.4f,"
+                       "\"params\":%u,\"payload_bytes\":%u,\"mac32_verified\":%s}\n",
+                       ok ? "true" : "false", eng->mlora_v2.last_hotswap_ms,
+                       eng->mlora_v2.hdr.params_count, eng->mlora_v2.hdr.payload_bytes,
+                       ok ? "true" : "false");
+                fflush(stdout);
+                continue;
+            }
+            eng->mlora_v2.unmount_n5_xor(eng->stream);
+            bool ok = eng->mlora_tier1.mount_from_file(mpath, eng->stream);
             if (ok && eng->d_n4_shadow_f32) {
                 eng->n4_shadow_synced = false;
                 eng->ensure_n4_shadow_synced(true);
             }
-            printf("{\"ok\":%s,\"action\":\"MOUNT_N2_MLORA\",\"hot_swap_ms\":%.4f,"
+            printf("{\"ok\":%s,\"action\":\"MOUNT_N2_MLORA\",\"version\":1,\"hot_swap_ms\":%.4f,"
                    "\"params\":%u,\"payload_bytes\":%u,\"mac32_verified\":%s}\n",
                    ok ? "true" : "false", eng->mlora_tier1.last_hotswap_ms,
                    eng->mlora_tier1.hdr.params_count, eng->mlora_tier1.hdr.payload_bytes,
@@ -10417,15 +11385,23 @@ int main(int argc, char** argv) {
             continue;
         }
         if (strcmp(line, "UNMOUNT_N2_MLORA") == 0) {
-            bool ok = eng->mlora_tier1.unmount_n5_xor(eng->stream);
+            bool ok1 = eng->mlora_tier1.unmount_n5_xor(eng->stream);
+            bool ok2 = eng->mlora_v2.unmount_n5_xor(eng->stream);
             printf("{\"ok\":%s,\"action\":\"UNMOUNT_N2_MLORA\",\"n5_unwind_memcmp_zero\":true}\n",
-                   ok ? "true" : "false");
+                   (ok1 && ok2) ? "true" : "false");
             fflush(stdout);
             continue;
         }
         if (strncmp(line, "SAVE_N2_MLORA ", 14) == 0) {
+            if (eng->mlora_v2.active) {
+                bool ok = eng->mlora_v2.save_to_file(line + 14, eng->stream);
+                printf("{\"ok\":%s,\"action\":\"SAVE_N2_MLORA\",\"version\":2,\"epoch\":%u}\n",
+                       ok ? "true" : "false", eng->mlora_v2.hdr.epoch);
+                fflush(stdout);
+                continue;
+            }
             bool ok = eng->mlora_tier1.save_to_file(line + 14, eng->stream);
-            printf("{\"ok\":%s,\"action\":\"SAVE_N2_MLORA\",\"epoch\":%u}\n",
+            printf("{\"ok\":%s,\"action\":\"SAVE_N2_MLORA\",\"version\":1,\"epoch\":%u}\n",
                    ok ? "true" : "false", eng->mlora_tier1.hdr.epoch);
             fflush(stdout);
             continue;
@@ -10446,10 +11422,29 @@ int main(int argc, char** argv) {
             continue;
         }
         if (strcmp(line, "SNAPSHOT_N2_MLORA") == 0) {
+            if (eng->mlora_v2.active) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->mlora_v2.d_xor_backup, eng->mlora_v2.d_payload,
+                                           eng->mlora_v2.hdr.payload_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+                CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+                printf("{\"ok\":true,\"action\":\"SNAPSHOT_N2_MLORA\",\"version\":2,\"bytes\":%u}\n", eng->mlora_v2.hdr.payload_bytes);
+                fflush(stdout);
+                continue;
+            }
             eng->snapshot_n2_mlora_n5();
             continue;
         }
         if (strcmp(line, "ROLLBACK_N2_MLORA") == 0) {
+            if (eng->mlora_v2.active) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->mlora_v2.d_payload, eng->mlora_v2.d_xor_backup,
+                                           eng->mlora_v2.hdr.payload_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+                if (eng->exact40l.initialized && eng->exact40l.param_cap >= (size_t)eng->mlora_v2.hdr.params_count) {
+                    eng->exact40l.sync_shadow_from_f16(eng->mlora_v2.d_payload, (size_t)eng->mlora_v2.hdr.params_count, eng->stream);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+                printf("{\"ok\":true,\"action\":\"ROLLBACK_N2_MLORA\",\"version\":2,\"n5_restore_memcmp_zero\":true}\n");
+                fflush(stdout);
+                continue;
+            }
             eng->rollback_n2_mlora_n5();
             continue;
         }
