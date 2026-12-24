@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "qwen4_q1_pulsar_e8v.h"
 
 #ifdef __cplusplus
 extern "C" {

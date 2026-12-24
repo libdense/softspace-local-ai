@@ -1,0 +1,99 @@
+{
+  "campaign": "Qwen4-35B-A3B-Pure-Softspace-Speed-Upgrade-Waves-Q1-Q4",
+  "status": "PASS",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3070 8 GiB (sm_86, compute_86 PTX embedded)",
+    "cpu": "AMD Ryzen 5 5600X (6C AVX2/BMI2, 5-core pinned condvar-sleeping cold pool cores 1..5)"
+  },
+  "benchmark_workload": {
+    "prompts": "4 novel multi-language coding prompts (Python merge_intervals, C11 zero-LUT crc32_ieee, Go NaturalLess, POSIX awk p95)",
+    "decode_tokens_per_prompt": 64,
+    "temperature": 0.0,
+    "vram_cache_mb": 2600,
+    "cpu_cold": true
+  },
+  "speed_ladder_rtx3070_tok_s": {
+    "baseline_q4_0_cpu_cold": {
+      "vram_slots": 1331,
+      "spec0_b1_p0": 20.45,
+      "spec0_b1_p1": 22.08,
+      "spec0_b4_multi": 47.63,
+      "spec4_b1_p0": 21.76,
+      "spec4_b1_p1": 28.73,
+      "spec4_b4_multi": 43.48
+    },
+    "wave_q2_q4_lossless_dp4a_cudagraph_rowsharded": {
+      "vram_slots": 1289,
+      "spec0_b1_p0": 30.47,
+      "spec0_b1_p0_speedup_pct": 49.0,
+      "spec0_b1_p0_parity": "64/64",
+      "spec0_b1_p1": 34.02,
+      "spec0_b1_p1_speedup_pct": 54.1,
+      "spec0_b1_p1_parity": "64/64",
+      "spec0_b4_multi": 49.67,
+      "spec0_b4_multi_peak_measured": 52.02,
+      "spec4_b1_p1": 30.88,
+      "spec4_b1_p1_accept_rate": 0.828,
+      "spec4_b1_p1_parity": "64/64"
+    },
+    "wave_q2_q3_n3a_skip_0p08_ent1p98": {
+      "vram_slots": 1321,
+      "spec0_b1_p0_peak": 31.22,
+      "spec0_b1_p0_speedup_pct": 52.7,
+      "spec0_b1_p1_peak": 33.55,
+      "spec0_b1_p1_speedup_pct": 51.9,
+      "spec0_b1_p1_parity": "64/64",
+      "spec0_b4_multi_peak": 57.20,
+      "spec0_b4_multi_speedup_pct": 20.1,
+      "spec4_b4_multi": 52.80
+    },
+    "wave_q1_h32_e8v_3p25b_pbit_pulsar": {
+      "pack_size_gib": 16.953,
+      "expert_slab_bytes": 1277952,
+      "sample_cosine_vs_q4": 0.982797,
+      "imp9_seal_tamper_catch": "128/128",
+      "imp3_mac32": "0x10056093",
+      "boot_s": 10.7,
+      "vram_slots_rtx3070_8gb": 1896,
+      "vram_slot_gain_vs_q4_pct": 47.1,
+      "vram_hit_rate_rtx3070": 0.6068,
+      "h2d_reduction_vs_q4_pct": 35.3,
+      "rtx3090_24gb_vram_residency": "100% (10,240/10,240 experts, 0 CPU cold misses)",
+      "rtx3070_b1_p0_tok_s": 14.53,
+      "rtx3070_b1_p0_n3a_tok_s": 17.23,
+      "rtx3070_spec4_accept_rate": 0.697,
+      "cjk_leaks": 0
+    },
+    "wave_q4_mtp3_trained_module": {
+      "payload_mib": 13.52,
+      "train_tokens": 6632,
+      "train_wall_s": 7.8,
+      "val_cos_h": 0.93104,
+      "imp3_tamper_catch": "128/128",
+      "status": "verified opt-in substrate (--mtp3-file); SC-048 VRAM-resident draft (64-83% accept) retained as default speculator"
+    }
+  },
+  "openevals_p5_smoke_gate": {
+    "status": "PASS",
+    "upstream_probe_chat": "4/4 turns parse, 0 think leaks, apply_template ok",
+    "n_concurrent_4_burst": "4/4 HTTP 200 in 3.18s, 0 CJK leaks, coalesced_waves=1",
+    "pi_1_10_0_sse_wire": "PASS (tool_calls=1, role=tool roundtrip, usage_seen=true, [DONE])",
+    "track_a_peft_merge_err": 1.4305e-06,
+    "peak_vram_mib": 6614.0,
+    "host_swap_kb": 0
+  },
+  "pure_softspace_hygiene": {
+    "oracle_v6_strict_zero_lut": "8/8 files PASS (purity=1.0, rlvr=1.0, violations=[], bottlenecks=[])",
+    "cpu_fma_instructions": 0,
+    "gpu_stack_bytes_new_kernels": 0,
+    "gpu_local_spills_new_kernels": 0,
+    "hot_cudamemset_calls": 0,
+    "sm75_ldgsts_instructions": 0,
+    "embedded_ptx_compute_86": true,
+    "lean_4_37_1_proofs": "50/50 PASS in qwen4-35b-a3b-softspace-1t (6/6 new in Qwen4SpeedWavesQ1Q4Proofs.lean, 0 sorry, 0 custom axioms, 0 native_decide)"
+  },
+  "synced_repos": [
+    "libdense/qwen4-35b-a3b-softspace-1t",
+    "libdense/softspace-local-ai"
+  ]
+}
