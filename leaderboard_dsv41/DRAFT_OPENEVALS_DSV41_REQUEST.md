@@ -1,24 +1,27 @@
 # draft openevals local-llm-leaderboard evaluation request (unsent)
 
-> status: draft only, held locally pending live A/B verification review and explicit publication sign-off.
+> status: **draft only (unsent)**. held locally pending user review and explicit publication sign-off before opening any external huggingface discussion or pull request.
+
+## strict openevals compliance ("same harness, same budget")
+
+- all leaderboard evaluations run with `--strict-openevals` enabled by default in `scripts/serve_softspace_dsv41.sh`.
+- under `--strict-openevals`: `0` server-side prompt injection, `0` shadow sandbox execution, `0` hidden retries, `0` undisclosed multi-branching (`branches=1`), exact `usage` reporting, and `1` forward pass per Pi 1.10.0 turn.
+- local multi-branch pulsar/vault features remain strictly opt-in outside openevals mode.
 
 ## model and runtime submission
 
-- **display name:** `deepseek-v4.1-flash (jolt x pulsar x hyperfactor-ipr, 8 gb vram)`
-- **base checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash` (40 layers, 384 routed experts, 6 active per token, 129,280 vocab)
-- **runtime:** pure-softspace `jolt` (`dsv41_gpu_session`, portable `sm_75`/`sm_86` cuda, zero `LDGSTS`, zero ollama/vllm/llama.cpp/pytorch)
-- **memory footprint:** `<= 6.8 GiB` peak vram on a single consumer 8 gb gpu, `0 B` swap
-- **harness compatibility:** `pi 1.10.0` / `harbor-hf-jobs` via `scripts/serve_softspace_dsv41.sh` (`MODEL_BASE_URL`, `SERVE_EXPOSED=1`)
+- **display name:** `deepseek-v4.1-flash (pure-softspace jolt + pbit x pulsar mixed-lattice)`
+- **base checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash` (40 layers, 384 routed experts, 6 active per token, 129,280 vocab, `262,144` context)
+- **runtime:** pure-softspace `jolt` (`bin/dsv41_gpu_session`, portable `sm_75`/`sm_86` + `compute_86` ptx for `sm_90` h200 and `sm_120` rtx pro 6000, `SM75_LDGSTS=0`, zero ollama/vllm/llama.cpp/pytorch)
+- **memory footprint & scaling:**
+  - `<= 6.59 GiB` peak vram on an 8 gb consumer gpu (`6,583.9 MiB` engine vram, `8` hot `mxfp4` vram slots, `0 B` swap)
+  - auto-scales up to `6,144` hot expert vram slots on 96 gb rtx pro 6000 / 141 gb h200 cloud gpus
+  - `pbit x pulsar` mixed-lattice salience folding (`15,424 B <= 16 KiB l1d` `hwm1` routing table) compresses `275.4 GiB -> 89.38 GiB` (`3.081x`, fitting 100% inside a single 96 gb rtx pro 6000 with `> 6 GiB` kv headroom and 100% inside 125.7 GiB host ram)
+- **harness compatibility:** `pi 1.10.0` / `harbor-hf-jobs` via `scripts/serve_softspace_dsv41.sh` (`PORT=8080`, `SERVE_EXPOSED=1 -> MODEL_RELAY_UPSTREAM`, `/apply-template`, `LLAMA_BENCH=1 -> probe_chat.py`, `run_benchmark.sh "$@"`)
 
-## pure-softspace inference architecture
+## local verification summary
 
-1. **exact 64-head csa2 + 4-source compressor + dynamic mhc sinkhorn:** full 40-layer 64-head attention, per-layer 128-token sliding window kv, 4-source compressor (`L in {2,8,14,20}`), output inverse yarn rope, and dynamic 4-stream hyper-connection sinkhorn mixing authenticated via `hwm1` `imp-3 mac32` sidecars.
-2. **parallel `b = 4` shared-prefix `hyperfactor-ipr` + `pulsar` consensus (`d_t = f_t cap r_t`):** four concurrent candidate branches over one `n5` involutory prefix kv snapshot (`0%` redundant prefix prefill), gated by a `< 2 ms` zero-token silicon pre-flight verifier (dsml tool schema, python ast, `bash -n`, json, balanced delimiters across js/ts/go/rust/c), fast-exiting on `>= 2` agreeing branches (`n3a = 0`) and running an `s13 builder x breaker` head-to-head critique on decisive patch disagreements.
-3. **`o(1)` `contextvaulto1` working memory + `s17 brent` anti-loop pivot:** bounded slot-0 ledger tracking edited files and latest test assertions, with `p = 1..6` trailing-window cycle escape.
-4. **zero-contamination `engineeringvaulto1`:** `2,053 B` `hwm1`-sealed general software engineering crystals (zero benchmark data), retrieved surgically on demand (`<= 200` tokens).
-
-## local verification summary (to be filled from `receipts/wave_ds3_dsv41_local_ab.json`)
-
-- **lean 4.37.1 formal spine:** `lean/Dsv41LeaderboardProofs.lean` (`4/4` theorems, `0` `sorry`, `0` custom axioms, `0` `native_decide`)
-- **oracle audit:** `softspace_oracle_v6 --strict-zero-lut` `100% PASS`
-- **24-task held-out swe + terminal a/b receipt:** see `receipts/wave_ds3_dsv41_local_ab.json`
+- **strict gateway & live probe (`receipts/wave_p1_dsv41_probe_chat.json`):** `engine_vram_mib = 6,583.9 <= 6,800`, `context_length = 262,144`, `/apply-template` exact official deepseek-v4.1-flash format (`Reasoning Effort: 75`), live coherent turn 1, `0` `<think>` leaks in `content`.
+- **`pbit x pulsar` zero-lut lattice certification (`receipts/wave_p2_pbit_pulsar_lattice_gpu.json` & `receipts/wave_p2_real_dsv41_weight_codec.json`):** `0.529 ms` gpu (`20.684 Gevals/s`), `0 B` gpu stack/spills, `SM75_LDGSTS=0`, `SM75_FMA=0`, `SM86_FMA=0`, `256/256` hwm1 bus tamper, `128/128` imp-9 tamper, `64/64` hutter `2x` mdl reject, `0.992318 -> 0.992464` cosine lift on `524,288` real bf16 deepseek weights (`0.1999%` outlier rate).
+- **lean 4.37.1 formal spine:** `lean/Dsv41LeaderboardProofs.lean` + `lean/WavesP1P2Proofs.lean` (`100%` pass under `make lean`, `0 sorry`, `0` custom axioms, `0 native_decide`).
+- **oracle audit:** `SoftspaceOracle v6 --strict-zero-lut` `100%` pass (`purity=1.0`, `v=[]`, `bn=[]`).
