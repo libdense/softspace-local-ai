@@ -98,7 +98,7 @@ int main(void) {
     const uint64_t K0 = 0x5157454E34543141ULL;
     const uint64_t K1 = 0x4D4C4F52414E3442ULL;
 
-    /* 1. Inbound HWM1 Frame Fail-Closed Verification (256/256 tamper catch) */
+    /* 1. Inbound HWM1 Frame Fail-Closed Verification (512/512 1-bit tamper catch across ALL 64 bytes!) */
     Q4T1Hwm1TrainFrame64 frame;
     memset(&frame, 0, sizeof(frame));
     frame.magic = 0x314D5748u;
@@ -112,6 +112,8 @@ int main(void) {
     frame.advantage = 1.0f;
     frame.n_anchors = (uint32_t)N_ANCHORS;
     frame.flags = 7u;
+    frame.digest_lo = 0x1122334455667788ULL;
+    frame.digest_hi = 0x99AABBCCDDEEFF01ULL;
     frame.seed = 0x12345678u;
     frame.mac32 = q4t1_frame_mac32(&frame, HWM_KEY);
     if (!q4t1_verify_inbound_frame(&frame, HWM_KEY)) {
@@ -119,7 +121,7 @@ int main(void) {
         return 1;
     }
     int hwm_tamper_caught = 0;
-    for (int b = 0; b < 256; ++b) {
+    for (int b = 0; b < 512; ++b) {
         Q4T1Hwm1TrainFrame64 bad = frame;
         uint8_t raw[64];
         memcpy(raw, &bad, 64u);
@@ -127,6 +129,14 @@ int main(void) {
         memcpy(&bad, raw, 64u);
         if (!q4t1_verify_inbound_frame(&bad, HWM_KEY)) hwm_tamper_caught++;
     }
+
+    /* 1b. Red-team FP16 SR canonicalization (-0.0f and tiny negative underflow MUST -> +0.0 0x0000u!) */
+    int f16_sr_edge_ok = (q4t1_f32_to_f16_sr_bits(0.0f, 0u, 0u) == 0x0000u &&
+                          q4t1_f32_to_f16_sr_bits(-0.0f, 0u, 0u) == 0x0000u &&
+                          q4t1_f32_to_f16_sr_bits(-1e-12f, 0u, 0u) == 0x0000u &&
+                          q4t1_f32_to_f16_sr_bits(1.0f, 0u, 0u) == 0x3C00u &&
+                          q4t1_f32_to_f16_sr_bits(-1.5f, 0u, 0u) == 0xBE00u &&
+                          (q4t1_f32_to_f16_sr_bits(1e9f, 0u, 0u) & 0x7C00u) != 0x7C00u) ? 1 : 0;
 
     /* 2. Cold Host Setup */
     float *h_A = (float *)calloc(n_elems, sizeof(float));
@@ -388,7 +398,8 @@ int main(void) {
     uint64_t hot_disk_delta = (wb1 >= wb0) ? (wb1 - wb0) : 0ULL;
     double iseal_speedup = full_seal_ns / (inc_seal_ns > 0.1 ? inc_seal_ns : 0.1);
 
-    int ok = (hwm_tamper_caught == 256)
+    int ok = (hwm_tamper_caught == 512)
+          && (f16_sr_edge_ok == 1)
           && (grad_rel_err < 1e-4)
           && (fp16_base_delta == 0.0)
           && (n4_outer_delta > 0.0)
@@ -398,15 +409,20 @@ int main(void) {
           && (iseal_tamper_caught == 128)
           && (hot_disk_delta == 0ULL);
 
-    printf("{\"status\":\"%s\",\"wave\":\"T1\",\"hwm1_tamper\":\"%d/256\","
-           "\"grad_check_rel_err\":%.3e,\"fp16_cliff_delta_sq\":%.3e,\"n4_shadow_outer_delta_sq\":%.3e,"
+    printf("{\"status\":\"%s\",\"wave\":\"T1-C11\",\"closed_glean\":%d,\"hwm1_tamper\":\"%d/512\","
+           "\"f16_sr_edge_ok\":%d,\"grad_check_rel_err\":%.3e,\"fp16_cliff_delta_sq\":%.3e,\"n4_shadow_outer_delta_sq\":%.3e,"
            "\"base_us_per_tok\":%.3f,\"n4_chunk_us_per_tok\":%.3f,\"grad_tok_speedup_x\":%.2f,"
            "\"sc049_gpu_us\":%.2f,\"sc049_max_leak\":%.3e,"
            "\"iseal_full_ns\":%.1f,\"iseal_inc_ns\":%.1f,\"iseal_speedup_x\":%.1f,"
            "\"iseal_bit_exact\":%d,\"n5_memcmp_zero\":%d,\"iseal_tamper\":\"%d/128\","
            "\"hot_disk_write_bytes_delta\":%llu}\n",
            ok ? "PASS" : "FAIL",
-           hwm_tamper_caught, grad_rel_err, fp16_base_delta, n4_outer_delta,
+#ifdef Q4T1_USE_CLOSED_GLEAN_TRAIN
+           1,
+#else
+           0,
+#endif
+           hwm_tamper_caught, f16_sr_edge_ok, grad_rel_err, fp16_base_delta, n4_outer_delta,
            base_us_per_tok, n4_us_per_tok, grad_tok_speedup,
            (double)sc049_ms * 1000.0, max_sc049_leak,
            full_seal_ns, inc_seal_ns, iseal_speedup,

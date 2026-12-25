@@ -25,11 +25,29 @@
 #include <math.h>
 
 #if defined(__has_include)
-#if __has_include("train_l1_iseal.inc") && __has_include("qwen4_prefix_tree.inc") && __has_include("train_n4_adamw.inc") && __has_include("train_sc049_proj.inc")
+#if defined(GLEAN_TRAIN_H)
+#define COLONY_GLEAN_INC_TRAIN_L1_ISEAL 1
+#define COLONY_GLEAN_INC_QWEN4_PREFIX_TREE 1
+#define COLONY_GLEAN_INC_TRAIN_N4_ADAMW 1
+#define COLONY_GLEAN_INC_TRAIN_SC049_PROJ 1
+#define Q4T1_USE_CLOSED_GLEAN_TRAIN 1
+#elif __has_include("train_l1_iseal.inc") && __has_include("qwen4_prefix_tree.inc") && __has_include("train_n4_adamw.inc") && __has_include("train_sc049_proj.inc")
+#ifndef COLONY_GLEAN_INC_TRAIN_L1_ISEAL
+#define COLONY_GLEAN_INC_TRAIN_L1_ISEAL 1
 #include "train_l1_iseal.inc"
+#endif
+#ifndef COLONY_GLEAN_INC_QWEN4_PREFIX_TREE
+#define COLONY_GLEAN_INC_QWEN4_PREFIX_TREE 1
 #include "qwen4_prefix_tree.inc"
+#endif
+#ifndef COLONY_GLEAN_INC_TRAIN_N4_ADAMW
+#define COLONY_GLEAN_INC_TRAIN_N4_ADAMW 1
 #include "train_n4_adamw.inc"
+#endif
+#ifndef COLONY_GLEAN_INC_TRAIN_SC049_PROJ
+#define COLONY_GLEAN_INC_TRAIN_SC049_PROJ 1
 #include "train_sc049_proj.inc"
+#endif
 #define Q4T1_USE_CLOSED_GLEAN_TRAIN 1
 #endif
 #endif
@@ -103,7 +121,12 @@ typedef struct {
 Q4T1_STATIC_ASSERT(sizeof(Q4T1TrainCavityL1d) <= 16384u, "AP-1: Q4T1TrainCavityL1d must fit <= 16 KiB L1d");
 
 Q4T1_HD uint32_t q4t1_rotl32(uint32_t x, uint32_t r) {
-    return (x << r) | (x >> (32u - r));
+    uint32_t s = r & 31u;
+#ifdef __CUDA_ARCH__
+    return __funnelshift_l(x, x, s);
+#else
+    return (x << s) | (x >> ((32u - s) & 31u));
+#endif
 }
 
 Q4T1_HD uint64_t q4t1_mix64(uint64_t x, uint64_t k) {
@@ -114,18 +137,23 @@ Q4T1_HD uint64_t q4t1_mix64(uint64_t x, uint64_t k) {
     return x ^ (x >> 31u);
 }
 
-/* Zero-LUT keyed ARX MAC32 for 64 B inbound/outbound HWM1 train frame */
+/* Zero-LUT keyed ARX MAC32 authenticating ALL 60 bytes [0..59] of 64 B HWM1 train frame (512/512 1-bit tamper catch!) */
 Q4T1_HD uint32_t q4t1_frame_mac32(const Q4T1Hwm1TrainFrame64 *f, uint32_t key) {
-    uint32_t v0 = 0x6A09E667u ^ key ^ f->magic ^ f->kind;
-    uint32_t v1 = 0xBB67AE85u ^ f->epoch ^ f->layer_mask_lo ^ f->layer_mask_hi;
-    uint32_t v2 = 0x3C6EF372u ^ ((uint32_t)f->token_chunk | ((uint32_t)f->n_anchors << 16u)) ^ f->flags ^ f->seed;
-    uint32_t lr_u = 0u, cl_u = 0u, av_u = 0u;
-    memcpy(&lr_u, &f->lr, 4u);
-    memcpy(&cl_u, &f->clip_eps, 4u);
-    memcpy(&av_u, &f->advantage, 4u);
-    uint32_t v3 = 0xA54FF53Au ^ lr_u ^ cl_u ^ av_u
-                ^ (uint32_t)(f->digest_lo & 0xffffffffu)
-                ^ (uint32_t)(f->digest_hi >> 32u);
+    uint32_t w[16];
+    memcpy(w, f, 64u);
+    w[15] = 0u; /* zero mac32 slot at offset 60 so bytes [0..59] are 100% authenticated */
+    uint32_t v0 = 0x6A09E667u ^ key;
+    uint32_t v1 = 0xBB67AE85u ^ q4t1_rotl32(key, 7u);
+    uint32_t v2 = 0x3C6EF372u ^ q4t1_rotl32(key, 13u);
+    uint32_t v3 = 0xA54FF53Au ^ q4t1_rotl32(key, 21u);
+    for (uint32_t i = 0u; i < 15u; ++i) {
+        v0 ^= w[i];
+        v2 += w[i] ^ (i * 0x9E3779B9u);
+        v0 += v1; v3 = q4t1_rotl32(v3 ^ v0, 16u);
+        v2 += v3; v1 = q4t1_rotl32(v1 ^ v2, 12u);
+        v0 += v1; v3 = q4t1_rotl32(v3 ^ v0, 8u);
+        v2 += v3; v1 = q4t1_rotl32(v1 ^ v2, 7u);
+    }
     for (uint32_t r = 0u; r < 6u; ++r) {
         v0 += v1; v3 = q4t1_rotl32(v3 ^ v0, 16u);
         v2 += v3; v1 = q4t1_rotl32(v1 ^ v2, 12u);
@@ -135,13 +163,16 @@ Q4T1_HD uint32_t q4t1_frame_mac32(const Q4T1Hwm1TrainFrame64 *f, uint32_t key) {
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-/* Fail-closed inbound verification (AP-8: must verify BEFORE GPU dispatch) */
+/* Fail-closed constant-time inbound verification (AP-8: must verify BEFORE GPU dispatch) */
 Q4T1_HD int q4t1_verify_inbound_frame(const Q4T1Hwm1TrainFrame64 *f, uint32_t key) {
     if (!f) return 0;
-    if (f->magic != 0x314D5748u || f->kind != Q4T1_ISEAL_MAGIC) return 0;
-    if (f->token_chunk == 0u || f->token_chunk > 256u) return 0;
-    if (f->n_anchors > Q4T1_MAX_ANCHORS) return 0;
-    return (q4t1_frame_mac32(f, key) == f->mac32) ? 1 : 0;
+    uint32_t want = q4t1_frame_mac32(f, key);
+    uint32_t bad = (f->magic ^ 0x314D5748u)
+                 | (f->kind ^ Q4T1_ISEAL_MAGIC)
+                 | (f->mac32 ^ want)
+                 | (uint32_t)(f->token_chunk == 0u || f->token_chunk > 256u)
+                 | (uint32_t)(f->n_anchors > Q4T1_MAX_ANCHORS);
+    return (bad == 0u) ? 1 : 0;
 }
 
 /* Carrier 128-bit keyed hash contribution for O(changed) additive slab seal (closed glean `is_lo`/`is_hi`) */
@@ -197,16 +228,18 @@ static inline int q4t1_iseal_toggle_patches(uint32_t *slab_u32, uint32_t n_carri
     return 1;
 }
 
-/* Zero-LUT deterministic APEX-100 Carry-XOR stochastic rounding FP32 -> FP16 */
+/* Zero-LUT deterministic APEX-100 Carry-XOR stochastic rounding FP32 -> FP16
+ * Canonicalizes -0.0f and negative subnormal underflow-to-zero to +0.0 (0x0000u),
+ * and aligns subnormal dither exactly to the FP16 subnormal LSB (matches glean-train C06!). */
 Q4T1_HD uint16_t q4t1_f32_to_f16_sr_bits(float v, uint32_t idx, uint32_t step_seed) {
-    /* Deterministic zero-LUT 13-bit stochastic dither aligned to FP16 mantissa LSB (10 bits vs 23 bits) */
     uint32_t u = 0u;
     memcpy(&u, &v, 4u);
-    uint32_t exp_bits = (u >> 23u) & 0xFFu;
-    if (exp_bits == 0xFFu || v == 0.0f) {
-        uint32_t sign = (u >> 16u) & 0x8000u;
-        if (v == 0.0f) return (uint16_t)sign;
-        return (uint16_t)(sign | 0x7C00u | ((u & 0x7FFFFFu) ? 1u : 0u));
+    uint32_t mag = u & 0x7FFFFFFFu;
+    uint32_t sign = (u >> 16u) & 0x8000u;
+    if (mag == 0u) return 0x0000u; /* Canonicalize +0.0f and -0.0f -> +0.0 (0x0000u) */
+    uint32_t exp_bits = (mag >> 23u) & 0xFFu;
+    if (exp_bits == 0xFFu) {
+        return (uint16_t)(sign | 0x7C00u | ((mag & 0x7FFFFFu) ? 0x0200u : 0u));
     }
 #ifdef Q4T1_USE_CLOSED_GLEAN_TRAIN
     uint32_t dither = (uint32_t)apex_dither13((int64_t)idx, (int64_t)step_seed);
@@ -217,21 +250,191 @@ Q4T1_HD uint16_t q4t1_f32_to_f16_sr_bits(float v, uint32_t idx, uint32_t step_se
     h ^= (h >> 15u);
     uint32_t dither = h & 0x1FFFu;
 #endif
-    /* Add unbiased [0, 2^13 - 1] dither before truncating lower 13 mantissa bits */
-    uint32_t mag = u & 0x7FFFFFFFu;
+    int32_t e_raw = (int32_t)exp_bits - 112;
+    if (e_raw <= 0) {
+        /* Subnormal FP16 range (2^-24 .. 2^-14): align 13-bit dither to exact subnormal LSB! */
+        if (e_raw < -11) return 0x0000u; /* Strictly below 0.5 * min_subnormal -> +0.0 */
+        uint32_t m = (mag & 0x7FFFFFu) | 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e_raw); /* 14..25 */
+        uint32_t d_sub = (shift >= 13u) ? (dither << (shift - 13u)) : (dither >> (13u - shift));
+        uint32_t res = (m + d_sub) >> shift;
+        if (res == 0u) return 0x0000u; /* Never emit -0.0 (0x8000u)! */
+        if (res >= 0x0400u) return (uint16_t)(sign | 0x0400u); /* Promoted to smallest normal 2^-14 */
+        return (uint16_t)(sign | res);
+    }
+    /* Normal FP16 range: add unbiased [0, 2^13 - 1] dither before truncating lower 13 mantissa bits */
     uint32_t rounded = mag + dither;
     int32_t e = (int32_t)((rounded >> 23u) & 0xFFu) - 112;
-    uint32_t sign = (u >> 16u) & 0x8000u;
-    if (e <= 0) {
-        if (e < -10) return (uint16_t)sign;
-        uint32_t m = (rounded & 0x7FFFFFu) | 0x800000u;
-        uint32_t shift = (uint32_t)(14 - e);
-        return (uint16_t)(sign | (m >> shift));
-    }
     if (e >= 31) return (uint16_t)(sign | 0x7BFFu); /* Clamp finite max */
     uint32_t mant = (rounded >> 13u) & 0x3FFu;
     return (uint16_t)(sign | ((uint32_t)e << 10u) | mant);
 }
+
+/* Zero-libm, zero-FMA IEEE-754 double rsqrt (bit seed + 5 Newton-Raphson steps) */
+Q4T1_HD double q4t1_f64_rsqrt_nolibm(double x) {
+    if (!(x > 0.0)) return 0.0;
+    uint64_t bits = 0ULL;
+    memcpy(&bits, &x, sizeof(bits));
+    uint64_t half_bits = 0x5FE6EB50C7B537A9ULL - (bits >> 1u);
+    double y = 0.0;
+    memcpy(&y, &half_bits, sizeof(y));
+    double hx = 0.5 * x;
+    for (uint32_t it = 0u; it < 5u; ++it) {
+        y = y * (1.5 - (hx * y) * y);
+    }
+    return y;
+}
+
+#ifdef Q4T1_USE_CLOSED_GLEAN_TRAIN
+/* Direct closed-glean `train_n4_adamw` C06 hooks: canonical FP16 SR + hardware `clz64` `a48_rsqrt` + AdamW step */
+Q4T1_HD uint16_t q4t1_q48_to_f16_sr_bits(int64_t v_q48, uint32_t idx, uint32_t seed) {
+    return (uint16_t)q48_to_f16_sr(v_q48, (int64_t)idx, (int64_t)seed);
+}
+
+Q4T1_HD int64_t q4t1_a48_rsqrt(int64_t a_q48) {
+    return a48_rsqrt(a_q48);
+}
+
+Q4T1_HD int q4t1_n4_adamw_step_q48(
+    train_n4_adamw *ad, uint32_t dim,
+    int64_t beta1_c_q48, int64_t beta2_c_q48,
+    int64_t lr_q48, int64_t wd_q48, int64_t eps2_q48,
+    uint32_t seed, int inverse
+) {
+    if (!ad || dim == 0u || dim > 64u) return -1;
+    if (inverse) adamw_n4_step_back(ad, (int64_t)dim, beta1_c_q48, beta2_c_q48, lr_q48, wd_q48, eps2_q48, (int64_t)seed);
+    else adamw_n4_step(ad, (int64_t)dim, beta1_c_q48, beta2_c_q48, lr_q48, wd_q48, eps2_q48, (int64_t)seed);
+    return 0;
+}
+
+/* Host/device closed-glean SC-049 Q16.48 two-pass Gram-Schmidt nullspace projection with
+ * fail-closed NaN/Inf bounds + rank-revealing zero-norm / collinear anchor guard! */
+Q4T1_HD double q4t1_sc049_project_f64_ws(
+    train_sc049_proj *sc_ws, double *grad, const double *u_anchors, uint32_t n_anc, uint32_t dim
+) {
+    if (!sc_ws || !grad || !u_anchors || n_anc == 0u || n_anc > Q4T1_MAX_ANCHORS || dim == 0u) return -1.0;
+    for (uint32_t d = 0u; d < dim; ++d) {
+        if (!(grad[d] == grad[d]) || grad[d] < -16384.0 || grad[d] > 16384.0) return -1.0;
+    }
+    for (uint32_t a = 0u; a < n_anc; ++a) {
+        const double *ua = u_anchors + (size_t)a * (size_t)dim;
+        for (uint32_t d = 0u; d < dim; ++d) {
+            if (!(ua[d] == ua[d]) || ua[d] < -16384.0 || ua[d] > 16384.0) return -1.0;
+        }
+    }
+    double gram[16][16], rmat[16][16];
+    int is_orthonormal = 1;
+    for (uint32_t a = 0u; a < n_anc; ++a) {
+        const double *ua = u_anchors + (size_t)a * (size_t)dim;
+        for (uint32_t b = a; b < n_anc; ++b) {
+            const double *ub = u_anchors + (size_t)b * (size_t)dim;
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < dim; ++d) dot += ua[d] * ub[d];
+            gram[a][b] = dot;
+            gram[b][a] = dot;
+            double err = dot - ((a == b) ? 1.0 : 0.0);
+            if (err < 0.0) err = -err;
+            if (err > 1e-12) is_orthonormal = 0;
+        }
+    }
+    const double scale = 281474976710656.0;
+    const double inv_scale = 1.0 / scale;
+    if (is_orthonormal) {
+        if (dim <= 64u) {
+            for (uint32_t a = 0u; a < n_anc; ++a) {
+                sc_ws->dot_p1[a] = 0LL;
+                sc_ws->dot_p2[a] = 0LL;
+                for (uint32_t d = 0u; d < dim; ++d) {
+                    sc_ws->u_anc[a][d] = (int64_t)(u_anchors[(size_t)a * (size_t)dim + (size_t)d] * scale);
+                }
+            }
+            for (uint32_t d = 0u; d < dim; ++d) sc_ws->grad[d] = (int64_t)(grad[d] * scale);
+            sc049_project_2pass(sc_ws, (int64_t)n_anc, (int64_t)dim);
+            for (uint32_t d = 0u; d < dim; ++d) grad[d] = (double)sc_ws->grad[d] * inv_scale;
+        } else {
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint32_t a = 0u; a < n_anc; ++a) {
+                    const double *ua = u_anchors + (size_t)a * (size_t)dim;
+                    int64_t dot_q48 = 0LL;
+                    for (uint32_t d = 0u; d < dim; ++d) {
+                        dot_q48 += q48_mul((int64_t)(ua[d] * scale), (int64_t)(grad[d] * scale));
+                    }
+                    for (uint32_t d = 0u; d < dim; ++d) {
+                        int64_t gq = (int64_t)(grad[d] * scale) - q48_mul(dot_q48, (int64_t)(ua[d] * scale));
+                        grad[d] = (double)gq * inv_scale;
+                    }
+                }
+            }
+        }
+    } else {
+        uint32_t rank = 0u;
+        for (uint32_t a = 0u; a < n_anc; ++a) {
+            if (!(gram[a][a] > 1e-12)) continue;
+            double row[16];
+            for (uint32_t j = 0u; j < n_anc; ++j) row[j] = (j == a) ? 1.0 : 0.0;
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    double ip = 0.0;
+                    for (uint32_t i = 0u; i < n_anc; ++i) {
+                        if (row[i] == 0.0) continue;
+                        double gi = 0.0;
+                        for (uint32_t j = 0u; j < n_anc; ++j) gi += gram[i][j] * rmat[r][j];
+                        ip += row[i] * gi;
+                    }
+                    for (uint32_t j = 0u; j < n_anc; ++j) row[j] -= ip * rmat[r][j];
+                }
+            }
+            double nsq = 0.0;
+            for (uint32_t i = 0u; i < n_anc; ++i) {
+                if (row[i] == 0.0) continue;
+                double gi = 0.0;
+                for (uint32_t j = 0u; j < n_anc; ++j) gi += gram[i][j] * row[j];
+                nsq += row[i] * gi;
+            }
+            if (!(nsq > 1e-12 * gram[a][a]) || !(nsq > 1e-12)) continue;
+            double inv_n = q4t1_f64_rsqrt_nolibm(nsq);
+            for (uint32_t j = 0u; j < n_anc; ++j) rmat[rank][j] = row[j] * inv_n;
+            rank++;
+        }
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            double ug[16], w[16];
+            for (uint32_t a = 0u; a < n_anc; ++a) {
+                const double *ua = u_anchors + (size_t)a * (size_t)dim;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < dim; ++d) dot += ua[d] * grad[d];
+                ug[a] = dot;
+                w[a] = 0.0;
+            }
+            for (uint32_t r = 0u; r < rank; ++r) {
+                double c = 0.0;
+                for (uint32_t j = 0u; j < n_anc; ++j) c += rmat[r][j] * ug[j];
+                for (uint32_t j = 0u; j < n_anc; ++j) w[j] += rmat[r][j] * c;
+            }
+            for (uint32_t a = 0u; a < n_anc; ++a) {
+                if (w[a] == 0.0) continue;
+                const double *ua = u_anchors + (size_t)a * (size_t)dim;
+                double wa = w[a];
+                for (uint32_t d = 0u; d < dim; ++d) grad[d] -= wa * ua[d];
+            }
+        }
+    }
+    double max_leak = 0.0;
+    for (uint32_t a = 0u; a < n_anc; ++a) {
+        const double *ua = u_anchors + (size_t)a * (size_t)dim;
+        double nsq = 0.0, dot = 0.0;
+        for (uint32_t d = 0u; d < dim; ++d) {
+            nsq += ua[d] * ua[d];
+            dot += ua[d] * grad[d];
+        }
+        if (dot < 0.0) dot = -dot;
+        if (nsq > 1e-12) {
+            double norm_dot = dot * q4t1_f64_rsqrt_nolibm(nsq);
+            if (norm_dot > max_leak) max_leak = norm_dot;
+        }
+    }
+    return max_leak;
+}
+#endif /* Q4T1_USE_CLOSED_GLEAN_TRAIN */
 
 #ifdef __CUDACC__
 
@@ -383,22 +586,25 @@ __global__ __launch_bounds__(256) void kernel_mlora_chunk_apply_n4_f32(
 
 /*
  * Wave T1 Kernel 2: On-GPU Two-Pass SC-049 Gram-Schmidt Nullspace Projection (< 50 us)
- * Projects grad_mat [N_vecs, D] strictly orthogonal to orthonormal U_anchors [n_anchors, D]
- * in double precision inside registers/shared memory (achieving ||U^T P(g)|| < 1e-12, 0 FMA).
+ * Projects grad_mat [N_vecs, D] strictly orthogonal to U_anchors [n_anchors, D]
+ * in double precision inside registers/shared memory (||U^T P(g)|| < 1e-12, 0 FMA).
+ * Hardened (C11 R2): guards n_anchors/D <= 0, computes <Ua,Ua> in the same single pass
+ * (0 extra memory traffic), skips zero-norm/non-finite anchors, and normalizes unnormalized anchors!
  */
 __global__ __launch_bounds__(256) void kernel_mlora_sc049_proj_f64(
     double       *grad_vecs,    /* [N_vecs, D] in/out */
-    const double *U_anchors,    /* [n_anchors, D] orthonormal */
+    const double *U_anchors,    /* [n_anchors, D] orthonormal or general */
     int           N_vecs,
     int           n_anchors,
     int           D
 ) {
     int v = blockIdx.x;
-    if (v >= N_vecs) return;
+    if (v >= N_vecs || n_anchors <= 0 || D <= 0) return;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     __shared__ double s_warp[8];
+    __shared__ double s_warp_n[8];
     __shared__ double s_proj;
     double *gv = grad_vecs + (size_t)v * (size_t)D;
 
@@ -406,24 +612,43 @@ __global__ __launch_bounds__(256) void kernel_mlora_sc049_proj_f64(
         for (int a = 0; a < n_anchors; ++a) {
             const double *Ua = U_anchors + (size_t)a * (size_t)D;
             double acc = 0.0;
+            double nsq = 0.0;
             for (int d = tid; d < D; d += 256) {
-                acc = __dadd_rn(acc, __dmul_rn(Ua[d], gv[d]));
+                double uval = Ua[d];
+                acc = __dadd_rn(acc, __dmul_rn(uval, gv[d]));
+                nsq = __dadd_rn(nsq, __dmul_rn(uval, uval));
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 acc = __dadd_rn(acc, __shfl_down_sync(0xFFFFFFFFu, acc, off));
+                nsq = __dadd_rn(nsq, __shfl_down_sync(0xFFFFFFFFu, nsq, off));
             }
-            if (lane == 0) s_warp[warp] = acc;
+            if (lane == 0) {
+                s_warp[warp] = acc;
+                s_warp_n[warp] = nsq;
+            }
             __syncthreads();
             if (tid == 0) {
                 double s0 = __dadd_rn(__dadd_rn(s_warp[0], s_warp[1]), __dadd_rn(s_warp[2], s_warp[3]));
                 double s1 = __dadd_rn(__dadd_rn(s_warp[4], s_warp[5]), __dadd_rn(s_warp[6], s_warp[7]));
-                s_proj = __dadd_rn(s0, s1);
+                double dot = __dadd_rn(s0, s1);
+                double n0 = __dadd_rn(__dadd_rn(s_warp_n[0], s_warp_n[1]), __dadd_rn(s_warp_n[2], s_warp_n[3]));
+                double n1 = __dadd_rn(__dadd_rn(s_warp_n[4], s_warp_n[5]), __dadd_rn(s_warp_n[6], s_warp_n[7]));
+                double tot_nsq = __dadd_rn(n0, n1);
+                if (!(tot_nsq > 1e-12) || !(dot == dot) || !(tot_nsq == tot_nsq)) {
+                    s_proj = 0.0; /* Fail-closed zero-norm / NaN guard */
+                } else {
+                    double nerr = tot_nsq - 1.0;
+                    if (nerr < 0.0) nerr = -nerr;
+                    s_proj = (nerr <= 1e-12) ? dot : __ddiv_rn(dot, tot_nsq);
+                }
             }
             __syncthreads();
             double c = s_proj;
-            for (int d = tid; d < D; d += 256) {
-                gv[d] = __dsub_rn(gv[d], __dmul_rn(c, Ua[d]));
+            if (c != 0.0) {
+                for (int d = tid; d < D; d += 256) {
+                    gv[d] = __dsub_rn(gv[d], __dmul_rn(c, Ua[d]));
+                }
             }
             __syncthreads();
         }

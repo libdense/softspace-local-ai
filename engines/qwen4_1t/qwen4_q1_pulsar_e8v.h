@@ -23,6 +23,19 @@
 #include <stddef.h>
 #include <string.h>
 
+#if defined(__has_include)
+#if defined(GLEAN_JOLT_PULSAR_H)
+#define COLONY_GLEAN_INC_H32_E8V_LATTICE_CODEC 1
+#define Q4E8V_USE_CLOSED_GLEAN_JOLT 1
+#elif __has_include("h32_e8v_lattice_codec.inc")
+#ifndef COLONY_GLEAN_INC_H32_E8V_LATTICE_CODEC
+#define COLONY_GLEAN_INC_H32_E8V_LATTICE_CODEC 1
+#include "h32_e8v_lattice_codec.inc"
+#endif
+#define Q4E8V_USE_CLOSED_GLEAN_JOLT 1
+#endif
+#endif
+
 #ifdef __CUDACC__
 #define Q1E8_HD __host__ __device__ __forceinline__
 #else
@@ -235,5 +248,31 @@ Q1E8_HD void q4_e8v_unpack24_to_u8x4(uint32_t u24, int32_t *out_w03, int32_t *ou
     *out_w47  = (int32_t)w47;
     *out_half = (int)((u24 >> 23) & 1u);
 }
+
+#ifdef Q4E8V_USE_CLOSED_GLEAN_JOLT
+/* Closed-glean `glean-jolt` (`hl_e8v_pack24` / `hl_e8v_pack24_back`) bit-exact reference hooks! */
+Q1E8_HD uint32_t q4_e8v_pack24_glean(const uint8_t u[8], uint32_t half_bit) {
+    struct h32_e8v_lattice_codec hl;
+    memset(&hl, 0, sizeof(hl));
+    for (uint32_t i = 0u; i < 8u; ++i) hl.e8_u[i] = (uint32_t)(u[i] & 7u);
+    hl.e8_half[0] = half_bit & 1u;
+    hl_e8v_pack24(&hl);
+    return hl.e8_u24[0];
+}
+
+Q1E8_HD void q4_e8v_unpack24_glean_to_u8x4(uint32_t u24, int32_t *out_w03, int32_t *out_w47, int *out_half) {
+    struct h32_e8v_lattice_codec hl;
+    memset(&hl, 0, sizeof(hl));
+    hl.e8_u24[0] = u24 & 0x00FFFFFFu;
+    hl_e8v_pack24_back(&hl);
+    uint32_t w03 = (hl.e8_u[0] & 7u) | ((hl.e8_u[1] & 7u) << 8u)
+                 | ((hl.e8_u[2] & 7u) << 16u) | ((hl.e8_u[3] & 7u) << 24u);
+    uint32_t w47 = (hl.e8_u[4] & 7u) | ((hl.e8_u[5] & 7u) << 8u)
+                 | ((hl.e8_u[6] & 7u) << 16u) | ((hl.e8_u[7] & 7u) << 24u);
+    *out_w03  = (int32_t)w03;
+    *out_w47  = (int32_t)w47;
+    *out_half = (int)(hl.e8_half[0] & 1u);
+}
+#endif /* Q4E8V_USE_CLOSED_GLEAN_JOLT */
 
 #endif /* QWEN4_Q1_PULSAR_E8V_H */

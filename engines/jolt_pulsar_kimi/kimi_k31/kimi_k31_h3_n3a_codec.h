@@ -17,6 +17,19 @@
 #include <string.h>
 #include "kimi_k31_format.h"
 
+#if defined(__has_include)
+#if defined(GLEAN_JOLT_PULSAR_H)
+#define COLONY_GLEAN_INC_H3_N3A_TRIT_CODEC 1
+#define KIMI_USE_CLOSED_GLEAN_H3_N3A 1
+#elif __has_include("h3_n3a_trit_codec.inc")
+#ifndef COLONY_GLEAN_INC_H3_N3A_TRIT_CODEC
+#define COLONY_GLEAN_INC_H3_N3A_TRIT_CODEC 1
+#include "h3_n3a_trit_codec.inc"
+#endif
+#define KIMI_USE_CLOSED_GLEAN_H3_N3A 1
+#endif
+#endif
+
 /* =========================================================================
  * 1. Campaign C: Theorem H3 + N3a 3-Trit / N3a-5Lvl Expert Storage Formats
  * ========================================================================= */
@@ -72,13 +85,13 @@ KIMI_HD uint8_t kimi_h3_canonical_e2m1(uint8_t code) {
     return ((code & 7U) == 0U) ? 0U : (code & 15U);
 }
 
-/* Exact OCP E2M1 decode (host & device identical, zero FMA) */
+/* Exact zero-LUT OCP E2M1 decode (host & device identical, 0 LUT AP-4 clean, 0 FMA!) */
 KIMI_HD float kimi_e2m1_val(uint32_t code) {
-    static const float kLut[16] = {
-         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    return kLut[code & 15U];
+    uint32_t mag = code & 7U;
+    /* Exact algebraic map for mag 0..7 -> 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 (2x scaled integers: 0,1,2,3,4,6,8,12) */
+    uint32_t two_v = (mag < 4U) ? mag : ((2U + (mag & 1U)) << ((mag >> 1U) - 1U));
+    float val = (float)two_v * 0.5f;
+    return (code & 8U) ? -val : val;
 }
 
 KIMI_HD float kimi_ue8m0_val(uint8_t sc) {
@@ -90,22 +103,40 @@ KIMI_HD float kimi_ue8m0_val(uint8_t sc) {
 
 /* Pack 5 ternary trits in {-1, 0, +1} (encoded as {0 -> -1, 1 -> 0, 2 -> +1}) into 1 byte [0..242] */
 KIMI_HD uint8_t kimi_pack_5trits(int8_t t0, int8_t t1, int8_t t2, int8_t t3, int8_t t4) {
+#ifdef KIMI_USE_CLOSED_GLEAN_H3_N3A
+    struct h3_n3a_trit_codec w;
+    memset(&w, 0, sizeof(w));
+    w.t[0] = (int64_t)(t0 + 1); w.t[1] = (int64_t)(t1 + 1); w.t[2] = (int64_t)(t2 + 1);
+    w.t[3] = (int64_t)(t3 + 1); w.t[4] = (int64_t)(t4 + 1);
+    h3_pack_5trits(&w);
+    return (uint8_t)w.pk[0];
+#else
     uint32_t v = (uint32_t)(t0 + 1)
                + 3U  * (uint32_t)(t1 + 1)
                + 9U  * (uint32_t)(t2 + 1)
                + 27U * (uint32_t)(t3 + 1)
                + 81U * (uint32_t)(t4 + 1);
     return (uint8_t)v;
+#endif
 }
 
-/* Branchless unpack of trit index k in [0..4] from packed 5-trit byte -> {-1, 0, +1} */
+/* Zero-LUT branchless unpack of trit index k in [0..4] from packed 5-trit byte -> {-1, 0, +1} */
 KIMI_HD int32_t kimi_unpack_trit_k(uint8_t pk, uint32_t k) {
-    static const uint16_t kRecip[5] = { 1U, 21846U, 7282U, 2428U, 810U }; /* exact floor(2^16/3^k)+1 */
-    uint32_t q = (k == 0U) ? (uint32_t)pk : (((uint32_t)pk * (uint32_t)kRecip[k]) >> 16);
+    if (pk >= 243U || k >= 5U) return 0;
+#ifdef KIMI_USE_CLOSED_GLEAN_H3_N3A
+    struct h3_n3a_trit_codec w;
+    memset(&w, 0, sizeof(w));
+    w.pk[0] = (int64_t)pk;
+    h3_pack_5trits_back(&w);
+    return (int32_t)w.t[k] - 1;
+#else
+    uint32_t rec = (k == 1U) ? 21846U : ((k == 2U) ? 7282U : ((k == 3U) ? 2428U : 810U));
+    uint32_t q = (k == 0U) ? (uint32_t)pk : (((uint32_t)pk * rec) >> 16);
     /* q mod 3 using multiply-shift (0 hardware div!) */
     uint32_t q3 = (q * 43691U) >> 17;
     uint32_t r  = q - 3U * q3;
     return (int32_t)r - 1;
+#endif
 }
 
 /* Decode FP12 (E8M4) scale packed into exp8 (byte 7) + mant4 (0..15) */
@@ -182,15 +213,34 @@ KIMI_HD int kimi_encode_mxfp4_blk_to_n3a3(const uint8_t *mxfp4_16b, uint8_t ue8m
     return 0;
 }
 
-/* Pack / unpack 3 symmetric 5-level weights in {-2,-1,0,+1,+2} into 1 byte [0..124] (0 div!) */
+/* Pack / unpack 3 symmetric 5-level weights in {-2,-1,0,+1,+2} into 1 byte [0..124] (0 div, 0 LUT!) */
 KIMI_HD uint8_t kimi_pack_3quints(int8_t q0, int8_t q1, int8_t q2) {
+#ifdef KIMI_USE_CLOSED_GLEAN_H3_N3A
+    struct h3_n3a_trit_codec w;
+    memset(&w, 0, sizeof(w));
+    w.q[0] = (int64_t)(q0 + 2);
+    w.q[1] = (int64_t)(q1 + 2);
+    w.q[2] = (int64_t)(q2 + 2);
+    h3_pack_3quints(&w);
+    return (uint8_t)w.qpk[0];
+#else
     return (uint8_t)((uint32_t)(q0 + 2) + 5U * (uint32_t)(q1 + 2) + 25U * (uint32_t)(q2 + 2));
+#endif
 }
 KIMI_HD int32_t kimi_unpack_quint_k(uint8_t pk, uint32_t k) {
-    static const uint16_t kRec5[3] = { 1U, 13108U, 2622U }; /* exact floor(2^16/5^k)+1 for pk <= 124 */
-    uint32_t q = (k == 0U) ? (uint32_t)pk : (((uint32_t)pk * (uint32_t)kRec5[k]) >> 16);
+    if (pk >= 125U || k >= 3U) return 0;
+#ifdef KIMI_USE_CLOSED_GLEAN_H3_N3A
+    struct h3_n3a_trit_codec w;
+    memset(&w, 0, sizeof(w));
+    w.qpk[0] = (int64_t)pk;
+    h3_pack_3quints_back(&w);
+    return (int32_t)w.q[k] - 2;
+#else
+    uint32_t rec = (k == 1U) ? 13108U : 2622U;
+    uint32_t q = (k == 0U) ? (uint32_t)pk : (((uint32_t)pk * rec) >> 16);
     uint32_t q5 = (q * 13108U) >> 16;
     return (int32_t)(q - 5U * q5) - 2;
+#endif
 }
 KIMI_HD uint32_t kimi_n3a5_b10_mant3(uint8_t b10) {
     return ((uint32_t)b10 * 2622U) >> 16; /* floor(b10 / 25) for b10 <= 199 */
