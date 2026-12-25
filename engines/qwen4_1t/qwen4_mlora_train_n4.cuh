@@ -24,6 +24,16 @@
 #include <string.h>
 #include <math.h>
 
+#if defined(__has_include)
+#if __has_include("train_l1_iseal.inc") && __has_include("qwen4_prefix_tree.inc") && __has_include("train_n4_adamw.inc") && __has_include("train_sc049_proj.inc")
+#include "train_l1_iseal.inc"
+#include "qwen4_prefix_tree.inc"
+#include "train_n4_adamw.inc"
+#include "train_sc049_proj.inc"
+#define Q4T1_USE_CLOSED_GLEAN_TRAIN 1
+#endif
+#endif
+
 #ifdef __CUDACC__
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -134,15 +144,20 @@ Q4T1_HD int q4t1_verify_inbound_frame(const Q4T1Hwm1TrainFrame64 *f, uint32_t ke
     return (q4t1_frame_mac32(f, key) == f->mac32) ? 1 : 0;
 }
 
-/* Carrier 128-bit keyed hash contribution for O(changed) additive slab seal */
+/* Carrier 128-bit keyed hash contribution for O(changed) additive slab seal (closed glean `is_lo`/`is_hi`) */
 Q4T1_HD Q4MloraDigest128 q4t1_carrier_contrib(const uint32_t w[4], uint32_t idx,
                                               uint64_t k0, uint64_t k1) {
+    Q4MloraDigest128 d;
+#ifdef Q4T1_USE_CLOSED_GLEAN_TRAIN
+    d.lo = (uint64_t)is_lo((int64_t)w[0], (int64_t)w[1], (int64_t)w[2], (int64_t)w[3], (int64_t)idx, (int64_t)k0, (int64_t)k1);
+    d.hi = (uint64_t)is_hi((int64_t)w[0], (int64_t)w[1], (int64_t)w[2], (int64_t)w[3], (int64_t)idx, (int64_t)k0, (int64_t)k1);
+#else
     uint64_t a = ((uint64_t)w[1] << 32u) | (uint64_t)w[0];
     uint64_t b = ((uint64_t)w[3] << 32u) | (uint64_t)w[2];
     uint64_t t = (uint64_t)idx * 0x9e3779b97f4a7c15ULL;
-    Q4MloraDigest128 d;
     d.lo = q4t1_mix64(a ^ t, k0) ^ q4t1_mix64(b + t, k1);
     d.hi = q4t1_mix64(b ^ (t << 1u), k1) ^ q4t1_mix64(a + (t >> 1u), k0 ^ 0x517cc1b727220a95ULL);
+#endif
     return d;
 }
 
@@ -193,13 +208,17 @@ Q4T1_HD uint16_t q4t1_f32_to_f16_sr_bits(float v, uint32_t idx, uint32_t step_se
         if (v == 0.0f) return (uint16_t)sign;
         return (uint16_t)(sign | 0x7C00u | ((u & 0x7FFFFFu) ? 1u : 0u));
     }
+#ifdef Q4T1_USE_CLOSED_GLEAN_TRAIN
+    uint32_t dither = (uint32_t)apex_dither13((int64_t)idx, (int64_t)step_seed);
+#else
     uint32_t h = (idx * 0x9E3779B9u) ^ (step_seed * 0x85EBCA6Bu);
     h ^= (h >> 16u);
     h *= 0x7FEB352Du;
     h ^= (h >> 15u);
+    uint32_t dither = h & 0x1FFFu;
+#endif
     /* Add unbiased [0, 2^13 - 1] dither before truncating lower 13 mantissa bits */
     uint32_t mag = u & 0x7FFFFFFFu;
-    uint32_t dither = h & 0x1FFFu;
     uint32_t rounded = mag + dither;
     int32_t e = (int32_t)((rounded >> 23u) & 0xFFu) - 112;
     uint32_t sign = (u >> 16u) & 0x8000u;
