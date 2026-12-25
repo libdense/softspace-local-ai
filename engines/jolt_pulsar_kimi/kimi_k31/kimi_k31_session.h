@@ -24,6 +24,7 @@ typedef struct {
     float    sleep_rel_tau;   /* Campaign P3: N3a=0 quiet sleep threshold w_k < tau * w_0 (0.0 = off, exact!) */
     float    sleep_cum_mass;  /* Campaign P3: N3a=0 cumulative router mass cutoff (0.0 = off, e.g. 0.90..0.95) */
     int      sleep_late_k;    /* Campaign P3: N3a=0 late-layer (L>=61) active expert cap (0 = off, e.g. 10..12) */
+    int      disable_code_pld;/* Wave C4: 0 = CodePLD-N6 + 2-way forks ON (default), 1 = legacy linear scan */
 } KimiSampleParams;
 
 typedef struct {
@@ -53,7 +54,12 @@ typedef struct {
     uint64_t n3a_experts_slept;         /* Campaign P3: experts kept asleep at n3a=0 (0 I/O, 0 PCIe, 0 FLOPs!) */
     uint64_t backbone_ram_pinned_bytes; /* Campaign P1: 100% RAM-pinned H32+Q3 backbone bytes */
     uint64_t ssd2_exp_hits;             /* Tier 2b: Read-Only 2nd SSD overflow HWM1 slab hits (100% zero-HDD 2.8T!) */
+    uint64_t code_pld_hits;             /* Wave C4: 16 KiB L1d CodePLD-N6 tree hits */
+    uint64_t code_pld_forks;            /* Wave C4: 2-way competing code continuation forks injected */
 } KimiRunStats;
+
+int             jolt_kimi_session_attach_code_crystal(KimiK31Session *s, const char *crystal_path);
+int             jolt_kimi_session_set_external_drafts(KimiK31Session *s, const uint8_t *hwm1_frame, uint32_t frame_bytes);
 
 KimiK31Session *jolt_kimi_session_create(const char *wp2_path, const char *model_dir, int ram_exp_cache_gb);
 int             jolt_kimi_session_set_expert_mode(KimiK31Session *s, int fmt_mode);

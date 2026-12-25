@@ -339,13 +339,15 @@ static void pack_head_f16_async(
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <traces.mtpt> <out.mtp3.hwm1> [epochs=45] [lr=1.5e-3]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <traces.mtpt> <out.mtp3.hwm1> [epochs=45] [lr=1.5e-3] [n_heads=3|4]\n", argv[0]);
         return 1;
     }
     const char* trace_path = argv[1];
     const char* out_path   = argv[2];
     int epochs = (argc >= 4) ? atoi(argv[3]) : 45;
     float base_lr = (argc >= 5) ? (float)strtod(argv[4], NULL) : 1.5e-3f;
+    uint32_t n_heads = (argc >= 6) ? (uint32_t)atoi(argv[5]) : Q4_MTP3_HEADS;
+    if (n_heads < 1u || n_heads > Q4_MTP_MAX_HEADS) n_heads = Q4_MTP3_HEADS;
     double t0 = now_sec();
 
     int fd = open(trace_path, O_RDONLY);
@@ -371,6 +373,11 @@ int main(int argc, char** argv) {
     for (int s = 0; s < N_seq; ++s) {
         uint32_t slen = 0;
         if (!read_all(fd, &slen, 4)) return 5;
+        if ((size_t)cur_off + (size_t)slen > tot_tok) {
+            fprintf(stderr, "FATAL: trace sequence length exceeds total_tokens (%zu + %u > %zu)\n",
+                    (size_t)cur_off, slen, tot_tok);
+            free(tmp_bf); close(fd); return 6;
+        }
         seq_lens[s] = (int)slen;
         seq_offs[s] = cur_off;
         for (uint32_t i = 0; i < slen; ++i) {
@@ -449,7 +456,7 @@ int main(int argc, char** argv) {
     const size_t wd_bytes = (size_t)D * R * sizeof(__half);
     const size_t gn_bytes = (size_t)D * sizeof(float);
     const size_t per_head_bytes = uh_bytes * 2u + wd_bytes + gn_bytes;
-    const size_t total_payload  = (size_t)Q4_MTP3_HEADS * per_head_bytes;
+    const size_t total_payload  = (size_t)n_heads * per_head_bytes;
     uint8_t* payload = (uint8_t*)malloc(total_payload);
 
     int* pair_src = (int*)malloc(tot_tok * sizeof(int));
@@ -457,7 +464,7 @@ int main(int argc, char** argv) {
     int* pair_tgt = (int*)malloc(tot_tok * sizeof(int));
     float mean_val_cos = 0.0f;
 
-    for (uint32_t head = 0; head < Q4_MTP3_HEADS; ++head) {
+    for (uint32_t head = 0; head < n_heads; ++head) {
         /* Build transitions: head k predicts h_{t+1} from (h_t, e_{t+1}) — and for k=1,2 also trains
          * on 1-step & (k+1)-step offsets with slight input noise so recursive rollouts stay sharp! */
         int n_pairs = 0;
@@ -474,20 +481,27 @@ int main(int argc, char** argv) {
             }
         }
         int n_val = n_pairs / 10;
-        if (n_val < B) n_val = B;
+        if (n_val < 1) n_val = 1;
+        if (n_pairs <= n_val + 1) {
+            fprintf(stderr, "FATAL: insufficient trace pairs (%d) for head %u\n", n_pairs, head);
+            return 7;
+        }
         int n_tr = n_pairs - n_val;
 
-        /* Deterministic Xavier init */
+        /* Deterministic Xavier init (sync before reusing h_winit to prevent DMA race!) */
         uint32_t rng = 0x50F759ACu ^ (head * 0x9E3779B9u);
         float sc_u = 1.0f / sqrtf((float)(2 * D));
         float sc_d = 0.1f / sqrtf((float)R);
         for (size_t i = 0; i < (size_t)R * D; ++i) h_winit[i] = ((float)(xorshift32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * sc_u;
         CK_CUDA(cudaMemcpyAsync(d_W_uh, h_winit, (size_t)R * D * 4u, cudaMemcpyHostToDevice, tn2_stream));
+        CK_CUDA(cudaStreamSynchronize(tn2_stream));
         for (size_t i = 0; i < (size_t)R * D; ++i) h_winit[i] = ((float)(xorshift32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * sc_u;
         CK_CUDA(cudaMemcpyAsync(d_W_ue, h_winit, (size_t)R * D * 4u, cudaMemcpyHostToDevice, tn2_stream));
+        CK_CUDA(cudaStreamSynchronize(tn2_stream));
         for (size_t i = 0; i < (size_t)D * R; ++i) h_winit[i] = ((float)(xorshift32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * sc_d;
         CK_CUDA(cudaMemcpyAsync(d_W_d,  h_winit, (size_t)D * R * 4u, cudaMemcpyHostToDevice, tn2_stream));
         CK_CUDA(cudaMemcpyAsync(d_g, init_g, (size_t)D * 4u, cudaMemcpyHostToDevice, tn2_stream));
+        CK_CUDA(cudaStreamSynchronize(tn2_stream));
         zero_optimizer_state(tn2_stream, d_m_uh, d_v_uh, d_m_ue, d_v_ue, d_m_d, d_v_d, d_m_g, d_v_g, D, R);
 
         int step = 0;
@@ -498,6 +512,7 @@ int main(int argc, char** argv) {
         for (int ep = 0; ep < epochs; ++ep) {
             for (int bi = 0; bi < n_batches; ++bi) {
                 ++step;
+                CK_CUDA(cudaStreamSynchronize(tn2_stream));
                 for (int i = 0; i < B; ++i) {
                     int idx = (int)(xorshift32(&rng) % (uint32_t)n_tr);
                     memcpy(h_bH + (size_t)i * D, all_H + (size_t)pair_src[idx] * D, (size_t)D * 4u);
@@ -551,7 +566,7 @@ int main(int argc, char** argv) {
         uint8_t* dst = payload + (size_t)head * per_head_bytes;
         pack_head_f16_async(tn2_stream, d_W_uh, d_W_ue, d_W_d, d_g, d_f16_tmp, dst, D, R, uh_bytes, wd_bytes, gn_bytes);
     }
-    mean_val_cos /= (float)Q4_MTP3_HEADS;
+    mean_val_cos /= (float)n_heads;
 
     Q4Mtp3Hdr64 ohdr;
     memset(&ohdr, 0, sizeof(ohdr));
@@ -560,7 +575,7 @@ int main(int argc, char** argv) {
     ohdr.version = 1u;
     ohdr.dim = Q4_MTP3_DIM;
     ohdr.rank = Q4_MTP3_RANK;
-    ohdr.n_heads = Q4_MTP3_HEADS;
+    ohdr.n_heads = n_heads;
     ohdr.payload_bytes = (uint32_t)total_payload;
     ohdr.imp3_mac32 = q4_mtp3_imp3_mac32(payload, total_payload, 0x50F759ACu);
     ohdr.train_tokens = (uint64_t)tot_tok;

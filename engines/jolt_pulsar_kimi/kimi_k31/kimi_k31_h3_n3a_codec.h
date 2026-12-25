@@ -309,7 +309,7 @@ KIMI_HD int kimi_encode_mxfp4_blk_to_n3a5(const uint8_t *mxfp4_16b, uint8_t ue8m
 
 #define KIMI_SPEC_MAX_NODES   256U  /* 256 x 64 B = exact 16,384 B L1d (AP-1 locked!) */
 #define KIMI_SPEC_MAX_DRAFT    16U  /* Up to 16 speculative draft tokens per single-sweep verify (T <= 17 <= 32!) */
-#define KIMI_SPEC_MAX_DEPTH     8U  /* Keeps cum_bloom64 O(1) clean read unsaturated */
+#define KIMI_SPEC_MAX_DEPTH    16U  /* Wave C4: full 16-depth chain support inside 32-bit tree_anc mask! */
 
 /* Exact 64 B Speculative Tree Cavity Node (ScCavityNode64-compatible ABI!) */
 typedef struct {

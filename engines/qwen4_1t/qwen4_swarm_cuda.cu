@@ -61,6 +61,7 @@ static __device__ __forceinline__ __nv_bfloat16 __ldg(const __nv_bfloat16* ptr) 
 #include "qwen4_entropy_tree.cuh"
 #include "qwen4_mlora_train_n4.cuh"
 #include "qwen4_exact_bwd_40l.cuh"
+#include "../common/sc_code_spec_16k.h"
 
 __global__ void kernel_q4t1_f16_to_f32_bulk(const __half* src, float* dst, size_t n) {
     size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
@@ -192,9 +193,10 @@ static constexpr int Q4_NGRAM_BASE      = 10000000;
 static constexpr int Q4_PLE_SHARDS      = 128;
 
 // SC-051 Self-Speculative Decoding constants (0 B PCIe Q4_0 draft shortlist in VRAM)
-static constexpr int Q4_SPEC_MAX_K         = 8;
-static constexpr int Q4_DRAFT_VOCAB        = 98816; // 98,816 Q4_0 rows = 108.6 MiB VRAM (0 B PCIe, 0.24 ms GEMV!)
+static constexpr int Q4_SPEC_MAX_K         = 12;
+static constexpr int Q4_DRAFT_VOCAB        = 98816; // 98,816 Q4_0 rows = 108.6 MiB VRAM (or 16,896 in --code-shortlist!)
 static constexpr int Q4_DRAFT_STATIC_VOCAB = 98304; // Top-98,304 frequent BPE ranks + 512 dynamic prompt/special tokens
+static constexpr int Q4_CODE_STATIC_VOCAB  = 16384; // Wave C2: 16,384-row code shortlist (6x faster draft lm_head, 18 MiB!)
 static constexpr int N2_MAX_SLOTS          = 16;    // AG04 16-slot Grassmannian N2 subspace packing
 
 static constexpr uint32_t Q4_HWM_MAGIC     = 0x4D483451u; // "Q4HM"
@@ -4982,10 +4984,21 @@ struct Qwen4RooflineEngine {
     uint64_t            cpu_cold_experts_total;
     uint64_t            nvme_stream_experts_total;
 
-    // SC-051 Speculative Decoding telemetry (reset per request)
+    // SC-051 Speculative Decoding + Wave C2 CodePLD-N6 telemetry (reset per request)
     uint64_t spec_drafted_tokens;
     uint64_t spec_accepted_tokens;
     uint64_t spec_rounds;
+    ScCodeSpec16K     code_pld;
+    uint32_t*         h_pld_ring;
+    uint32_t          pld_ring_cap;
+    uint8_t*          h_code_crystal_buf;
+    ScCodeCrystalView code_crystal_view;
+    bool              use_code_pld;
+    bool              use_code_shortlist;
+    int               draft_static_vocab;
+    uint64_t          code_pld_hits;
+    uint64_t          code_pld_drafted;
+    uint64_t          code_pld_accepted;
 
     // Cross-turn N4 persistent root token history & N5 exact state snapshots
     int*           live_prompt_ids;
@@ -5792,8 +5805,13 @@ struct Qwen4RooflineEngine {
               bool dual_quant_in = false, int think_cap_in = 256,
               bool expert_e8v_in = false, const char* e8v_pack_arg = "",
               float n3a_skip_eps_in = 0.0f, float n3a_entropy_cap_in = 1.98f,
-              const char* mtp3_file_arg = "") {
+              const char* mtp3_file_arg = "",
+              bool code_pld_in = true, const char* code_crystal_arg = "",
+              bool code_shortlist_in = false) {
         zero_init();
+        use_code_pld = code_pld_in && (spec_draft_k_in > 0);
+        use_code_shortlist = code_shortlist_in;
+        draft_static_vocab = use_code_shortlist ? Q4_CODE_STATIC_VOCAB : Q4_DRAFT_STATIC_VOCAB;
         soft_think_cap = (think_cap_in >= 0) ? think_cap_in : 256;
         n3a_skip_eps = (n3a_skip_eps_in > 0.0f) ? n3a_skip_eps_in : 0.0f;
         n3a_entropy_cap = (n3a_entropy_cap_in > 0.0f) ? n3a_entropy_cap_in : 1.98f;
@@ -6113,19 +6131,51 @@ struct Qwen4RooflineEngine {
         if (spec_draft_k > 0) {
             if (mtp3_file_arg && mtp3_file_arg[0]) {
                 if (mtp3.load_from_file(mtp3_file_arg, stream)) {
-                    fprintf(stderr, "[QWEN4-MTP3] Mounted HWM1-verified 3-head MTP-3 draft (%u MiB, val_cos=%.5f, mac=0x%08x)\n",
-                            mtp3.hdr.payload_bytes / (1024u * 1024u), mtp3.hdr.val_cos_h, mtp3.hdr.imp3_mac32);
+                    fprintf(stderr, "[QWEN4-MTP] Mounted HWM1-verified %u-head MTP draft (%u MiB, val_cos=%.5f, mac=0x%08x)\n",
+                            mtp3.n_heads_loaded, mtp3.hdr.payload_bytes / (1024u * 1024u), mtp3.hdr.val_cos_h, mtp3.hdr.imp3_mac32);
                 } else {
                     fprintf(stderr, "FATAL: Failed loading or verifying --mtp3-file %s\n", mtp3_file_arg);
                     exit(15);
                 }
             }
+            /* Wave C2: Pre-allocate cold ring for 16 KiB L1d CodePLD-N6 (0 hot heap!) */
+            pld_ring_cap = (uint32_t)i_max(4096, i_min(65536, max_seq + 64));
+            h_pld_ring = (uint32_t*)xcalloc((size_t)pld_ring_cap, sizeof(uint32_t));
+            sc_code_spec_init(&code_pld, pld_ring_cap, (uint32_t)spec_draft_k);
+            if (code_crystal_arg && code_crystal_arg[0]) {
+                int cfd = open(code_crystal_arg, O_RDONLY | O_CLOEXEC);
+                struct stat cst;
+                bool crys_ok = false;
+                if (cfd >= 0 && fstat(cfd, &cst) == 0 &&
+                    cst.st_size >= (off_t)sizeof(ScCodeCrystalHdr64) &&
+                    cst.st_size <= (off_t)(16 * 1024 * 1024)) {
+                    h_code_crystal_buf = (uint8_t*)xmalloc((size_t)cst.st_size);
+                    size_t got = 0u, want = (size_t)cst.st_size;
+                    while (got < want) {
+                        ssize_t r = read(cfd, h_code_crystal_buf + got, want - got);
+                        if (r <= 0) break;
+                        got += (size_t)r;
+                    }
+                    if (got == want &&
+                        hwm1_pld_crystal_verify(h_code_crystal_buf, want, 1u, SC_PLD_KEY0, SC_PLD_KEY1, &code_crystal_view)) {
+                        fprintf(stderr, "[QWEN4-CODE-PLD] Verified HWM1 syntax crystal %s (%u entries, 16 KiB L1d)\n",
+                                code_crystal_arg, code_crystal_view.n_entries);
+                        crys_ok = true;
+                    }
+                }
+                if (cfd >= 0) close(cfd);
+                if (!crys_ok) {
+                    fprintf(stderr, "FATAL: Fail-closed HWM1 crystal verification failed for %s\n", code_crystal_arg);
+                    exit(16);
+                }
+            }
             int T_ver = spec_draft_k + 1;
-            CUDA_CHECK(cudaMalloc(&d_draft_lm_qs, (size_t)Q4_DRAFT_VOCAB * (Q4_DIM / 2)));
-            CUDA_CHECK(cudaMalloc(&d_draft_lm_d,  (size_t)Q4_DRAFT_VOCAB * (Q4_DIM / 32) * sizeof(uint16_t)));
-            CUDA_CHECK(cudaMalloc(&d_draft_vocab_ids, (size_t)Q4_DRAFT_VOCAB * sizeof(int)));
+            int alloc_draft_vocab = use_code_shortlist ? (Q4_CODE_STATIC_VOCAB + 512) : Q4_DRAFT_VOCAB;
+            CUDA_CHECK(cudaMalloc(&d_draft_lm_qs, (size_t)alloc_draft_vocab * (Q4_DIM / 2)));
+            CUDA_CHECK(cudaMalloc(&d_draft_lm_d,  (size_t)alloc_draft_vocab * (Q4_DIM / 32) * sizeof(uint16_t)));
+            CUDA_CHECK(cudaMalloc(&d_draft_vocab_ids, (size_t)alloc_draft_vocab * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_vocab_to_draft,  (size_t)Q4_VOCAB * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_draft_logits,    (size_t)spec_draft_k * Q4_DRAFT_VOCAB * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_draft_logits,    (size_t)spec_draft_k * (size_t)alloc_draft_vocab * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_spec_draft_toks, (size_t)spec_draft_k * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_spec_draft_qprobs, (size_t)spec_draft_k * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_spec_n_acc, sizeof(int)));
@@ -6133,7 +6183,7 @@ struct Qwen4RooflineEngine {
             CUDA_CHECK(cudaMalloc(&d_draft_pick_slots, (size_t)Q4_TOPK * sizeof(int32_t)));
             CUDA_CHECK(cudaMalloc(&d_draft_pick_wts,   (size_t)Q4_TOPK * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_draft_pick_cnt,   sizeof(int32_t)));
-            h_draft_vocab_ids = (int*)xmalloc((size_t)Q4_DRAFT_VOCAB * sizeof(int));
+            h_draft_vocab_ids = (int*)xmalloc((size_t)alloc_draft_vocab * sizeof(int));
             h_vocab_to_draft  = (int*)xmalloc((size_t)Q4_VOCAB * sizeof(int));
             for (int l = 0; l < Q4_LAYERS; ++l) {
                 if (!is_full_attn_layer(l)) {
@@ -7729,20 +7779,22 @@ struct Qwen4RooflineEngine {
     }
 
     void init_draft_shortlist_static(void) {
+        const int stat_v = (draft_static_vocab > 0) ? draft_static_vocab : Q4_DRAFT_STATIC_VOCAB;
+        const int tot_v  = stat_v + 512;
         for (int i = 0; i < Q4_VOCAB; ++i) h_vocab_to_draft[i] = -1;
-        for (int i = 0; i < Q4_DRAFT_STATIC_VOCAB; ++i) {
+        for (int i = 0; i < stat_v; ++i) {
             h_draft_vocab_ids[i] = i;
             h_vocab_to_draft[i]  = i;
         }
-        for (int i = Q4_DRAFT_STATIC_VOCAB; i < Q4_DRAFT_VOCAB; ++i) h_draft_vocab_ids[i] = Q4_EOS_ID;
-        draft_vocab_count = Q4_DRAFT_STATIC_VOCAB;
+        for (int i = stat_v; i < tot_v; ++i) h_draft_vocab_ids[i] = Q4_EOS_ID;
+        draft_vocab_count = stat_v;
 
-        uint8_t*  h_qs = (uint8_t*)xmalloc((size_t)Q4_DRAFT_STATIC_VOCAB * (Q4_DIM / 2));
-        uint16_t* h_d  = (uint16_t*)xmalloc((size_t)Q4_DRAFT_STATIC_VOCAB * (Q4_DIM / 32) * sizeof(uint16_t));
+        uint8_t*  h_qs = (uint8_t*)xmalloc((size_t)stat_v * (Q4_DIM / 2));
+        uint16_t* h_d  = (uint16_t*)xmalloc((size_t)stat_v * (Q4_DIM / 32) * sizeof(uint16_t));
         constexpr int kThreads = 8;
         pthread_t th[kThreads];
         DraftLmRepackJob jobs[kThreads];
-        int step = Q4_DRAFT_STATIC_VOCAB / kThreads;
+        int step = stat_v / kThreads;
         for (int t = 0; t < kThreads; ++t) {
             jobs[t].src_q8   = h_lm_head_q8;
             jobs[t].src_s    = h_lm_head_s;
@@ -7750,26 +7802,28 @@ struct Qwen4RooflineEngine {
             jobs[t].dst_qs   = h_qs;
             jobs[t].dst_d    = h_d;
             jobs[t].r_begin  = t * step;
-            jobs[t].r_end    = (t == kThreads - 1) ? Q4_DRAFT_STATIC_VOCAB : (t + 1) * step;
+            jobs[t].r_end    = (t == kThreads - 1) ? stat_v : (t + 1) * step;
             pthread_create(&th[t], NULL, draft_lm_repack_worker, &jobs[t]);
         }
         for (int t = 0; t < kThreads; ++t) pthread_join(th[t], NULL);
-        CUDA_CHECK(cudaMemcpy(d_draft_lm_qs, h_qs, (size_t)Q4_DRAFT_STATIC_VOCAB * (Q4_DIM / 2), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_draft_lm_d,  h_d,  (size_t)Q4_DRAFT_STATIC_VOCAB * (Q4_DIM / 32) * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_draft_lm_qs, h_qs, (size_t)stat_v * (Q4_DIM / 2), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_draft_lm_d,  h_d,  (size_t)stat_v * (Q4_DIM / 32) * sizeof(uint16_t), cudaMemcpyHostToDevice));
         free(h_qs); free(h_d);
-        CUDA_CHECK(cudaMemcpy(d_draft_vocab_ids, h_draft_vocab_ids, (size_t)Q4_DRAFT_VOCAB * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_draft_vocab_ids, h_draft_vocab_ids, (size_t)tot_v * sizeof(int), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_vocab_to_draft,  h_vocab_to_draft,  (size_t)Q4_VOCAB * sizeof(int), cudaMemcpyHostToDevice));
     }
 
     void refresh_draft_shortlist(const int* prompt_toks, int P) {
         if (spec_draft_k <= 0 || !d_draft_lm_qs) return;
-        for (int i = Q4_DRAFT_STATIC_VOCAB; i < draft_vocab_count; ++i) {
+        const int stat_v = (draft_static_vocab > 0) ? draft_static_vocab : Q4_DRAFT_STATIC_VOCAB;
+        const int tot_v  = stat_v + 512;
+        for (int i = stat_v; i < draft_vocab_count; ++i) {
             int old_v = h_draft_vocab_ids[i];
-            if (old_v >= Q4_DRAFT_STATIC_VOCAB && old_v < Q4_VOCAB) h_vocab_to_draft[old_v] = -1;
+            if (old_v >= stat_v && old_v < Q4_VOCAB) h_vocab_to_draft[old_v] = -1;
         }
-        int cur = Q4_DRAFT_STATIC_VOCAB;
+        int cur = stat_v;
         auto add_tok = [&](int tid) {
-            if (cur >= Q4_DRAFT_VOCAB || tid < Q4_DRAFT_STATIC_VOCAB || tid >= Q4_VOCAB) return;
+            if (cur >= tot_v || tid < stat_v || tid >= Q4_VOCAB) return;
             if (h_vocab_to_draft[tid] >= 0) return;
             h_draft_vocab_ids[cur] = tid;
             h_vocab_to_draft[tid]  = cur;
@@ -7777,14 +7831,14 @@ struct Qwen4RooflineEngine {
         };
         const int specials[5] = { Q4_EOS_ID, 248045, 248046, 248068, 248069 };
         for (int i = 0; i < 5; ++i) add_tok(specials[i]);
-        for (int i = 0; i < P && cur < Q4_DRAFT_VOCAB; ++i) add_tok(prompt_toks[i]);
+        for (int i = 0; i < P && cur < tot_v; ++i) add_tok(prompt_toks[i]);
         draft_vocab_count = cur;
-        int n_dyn = cur - Q4_DRAFT_STATIC_VOCAB;
+        int n_dyn = cur - stat_v;
         if (n_dyn > 0) {
             uint8_t*  dyn_qs = (uint8_t*)xmalloc((size_t)n_dyn * (Q4_DIM / 2));
             uint16_t* dyn_d  = (uint16_t*)xmalloc((size_t)n_dyn * (Q4_DIM / 32) * sizeof(uint16_t));
             for (int i = 0; i < n_dyn; ++i) {
-                int vid = h_draft_vocab_ids[Q4_DRAFT_STATIC_VOCAB + i];
+                int vid = h_draft_vocab_ids[stat_v + i];
                 if (h_lm_head_q8 != NULL && h_lm_head_s != NULL) {
                     repack_q8_to_q4_0(h_lm_head_q8 + (size_t)vid * Q4_DIM, h_lm_head_s + vid, 1, Q4_DIM,
                                       dyn_qs + (size_t)i * (Q4_DIM / 2), dyn_d + (size_t)i * (Q4_DIM / 32));
@@ -7793,14 +7847,14 @@ struct Qwen4RooflineEngine {
                                           dyn_qs + (size_t)i * (Q4_DIM / 2), dyn_d + (size_t)i * (Q4_DIM / 32));
                 }
             }
-            CUDA_CHECK(cudaMemcpyAsync(d_draft_lm_qs + (size_t)Q4_DRAFT_STATIC_VOCAB * (Q4_DIM / 2), dyn_qs,
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_lm_qs + (size_t)stat_v * (Q4_DIM / 2), dyn_qs,
                                        (size_t)n_dyn * (Q4_DIM / 2), cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_draft_lm_d + (size_t)Q4_DRAFT_STATIC_VOCAB * (Q4_DIM / 32), dyn_d,
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_lm_d + (size_t)stat_v * (Q4_DIM / 32), dyn_d,
                                        (size_t)n_dyn * (Q4_DIM / 32) * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             free(dyn_qs); free(dyn_d);
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_draft_vocab_ids, h_draft_vocab_ids, (size_t)Q4_DRAFT_VOCAB * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_draft_vocab_ids, h_draft_vocab_ids, (size_t)tot_v * sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_vocab_to_draft,  h_vocab_to_draft,  (size_t)Q4_VOCAB * sizeof(int), cudaMemcpyHostToDevice, stream));
     }
 
@@ -9490,7 +9544,7 @@ struct Qwen4RooflineEngine {
         CUDA_CHECK(cudaMemcpyAsync(mtp3.d_e_tok, h_embed_tokens + (size_t)tid * Q4_DIM,
                                    (size_t)Q4_DIM * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
         mtp3.step_head(draft_idx, mtp3.d_h_cur, mtp3.d_e_tok, mtp3.d_h_cur, stream);
-        float* d_dl = d_draft_logits + (size_t)draft_idx * Q4_DRAFT_VOCAB;
+        float* d_dl = d_draft_logits + (size_t)draft_idx * (size_t)draft_vocab_count;
         kernel_gemv_q4_0_lmhead_draft<<<dim3((draft_vocab_count + 3) / 4, 1), 128, 0, stream>>>(
             mtp3.d_h_cur, d_draft_lm_qs, d_draft_lm_d, d_dl, draft_vocab_count);
         kernel_gpu_sample_draft_shortlist<<<1, 256, 0, stream>>>(
@@ -9500,10 +9554,10 @@ struct Qwen4RooflineEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    // Wave Q4: Harvest exact penultimate post-final_hc BF16 hidden states + embeddings for MTP-3 training
+    // Wave Q4: Harvest exact penultimate post-final_hc BF16 hidden states + embeddings for MTP-3/4 training
     void dump_mtp3_trace(const char* out_path, const int* toks, int P) {
-        if (!out_path || !out_path[0] || P < 4 || P > P_max) {
-            printf("{\"ok\":false,\"error\":\"invalid trace args\"}\n");
+        if (!out_path || !out_path[0] || P < 4 || P > P_max || kv_mode != KV_MODE_Q8) {
+            printf("{\"ok\":false,\"error\":\"invalid trace args or kv_mode!=q8\"}\n");
             fflush(stdout);
             return;
         }
@@ -9542,7 +9596,7 @@ struct Qwen4RooflineEngine {
                 kernel_partial_rope_seq<<<(C * Q4_ATTN_Q_HEADS * 32 + 255) / 256, 256, 0, stream>>>(d_q, C, Q4_ATTN_Q_HEADS, Q4_ATTN_HDIM, 0, true);
                 kernel_partial_rope_seq<<<(C * Q4_ATTN_KV_HEADS * 32 + 255) / 256, 256, 0, stream>>>(d_k, C, Q4_ATTN_KV_HEADS, Q4_ATTN_HDIM, 0, true);
                 kernel_quantize_kv_prefill_q8<<<dim3(C * Q4_ATTN_KV_HEADS, 2), 256, 0, stream>>>(
-                    d_k, d_v, d_k_cache_q8[l], d_k_scale[l], d_v_cache_q8[l], d_v_scale[l], max_seq, 0);
+                    d_k, d_v, d_k_cache_q8[l], d_k_scale[l], d_v_cache_q8[l], d_v_scale[l], 0, max_seq);
                 kernel_gqa_attn_prefill_gated_q8<<<dim3(C, Q4_ATTN_KV_HEADS), 256, 0, stream>>>(
                     d_q, d_gate, d_k_cache_q8[l], d_k_scale[l], d_v_cache_q8[l], d_v_scale[l], d_attn_o, 0);
                 gemm_bf16(d_attn_o, L.attn_o, d_blk, C, Q4_DIM, Q4_ATTN_Q_HEADS * Q4_ATTN_HDIM);
@@ -9669,7 +9723,7 @@ struct Qwen4RooflineEngine {
 
         run_hc_pre(final_hc, 1, false);
         apply_all_n2_slots(1);
-        float* d_dl = d_draft_logits + (size_t)draft_idx * Q4_DRAFT_VOCAB;
+        float* d_dl = d_draft_logits + (size_t)draft_idx * (size_t)draft_vocab_count;
         if (use_q2_grouped_dp4a) {
             kernel_q4_quantize_x_g32_dp4a<<<dim3(Q4_DIM >> 5, 1), 32, 0, stream>>>(d_x, d_x_grps32, Q4_DIM);
             kernel_gemv_q4_0_lmhead_draft_dp4a<<<dim3((draft_vocab_count + 3) / 4, 1), 128, 0, stream>>>(
@@ -9924,6 +9978,8 @@ struct Qwen4RooflineEngine {
                "\"centroid_bytes_per_page\":%zu,\"rope_map_mode\":\"ag07_1t_4160\","
                "\"spec_draft_k\":%d,\"spec_accept_rate\":%.4f,\"spec_drafted_tokens\":%llu,"
                "\"spec_accepted_tokens\":%llu,\"spec_rounds\":%llu,"
+               "\"code_pld_enabled\":%s,\"code_pld_hits\":%llu,\"code_pld_drafted\":%llu,"
+               "\"code_pld_accepted\":%llu,\"code_pld_adaptive_k\":%u,"
                "\"kv_d4\":%s,\"expert_d4\":%s,\"n2_active_slots\":%d,"
                "\"prefill_chunk\":%d,\"branches\":%d,\"unfolded\":%u,\"prompt_tokens\":%d,"
                "\"lcp_reused_tokens\":%d,\"prefix_hit_rate\":%.4f,"
@@ -9938,6 +9994,11 @@ struct Qwen4RooflineEngine {
                (unsigned long long)spec_drafted_tokens,
                (unsigned long long)spec_accepted_tokens,
                (unsigned long long)spec_rounds,
+               use_code_pld ? "true" : "false",
+               (unsigned long long)code_pld_hits,
+               (unsigned long long)code_pld_drafted,
+               (unsigned long long)code_pld_accepted,
+               code_pld.ctrl.adaptive_k,
                use_kv_d4 ? "true" : "false",
                use_expert_d4 ? "true" : "false",
                n2_active_count,
@@ -10144,6 +10205,9 @@ struct Qwen4RooflineEngine {
         spec_drafted_tokens = 0;
         spec_accepted_tokens = 0;
         spec_rounds = 0;
+        code_pld_hits = 0;
+        code_pld_drafted = 0;
+        code_pld_accepted = 0;
         vram_lru.req_hits = 0;
         vram_lru.req_misses = 0;
         kv_o1.reset_req_metrics();
@@ -10230,6 +10294,9 @@ struct Qwen4RooflineEngine {
         spec_drafted_tokens = 0;
         spec_accepted_tokens = 0;
         spec_rounds = 0;
+        code_pld_hits = 0;
+        code_pld_drafted = 0;
+        code_pld_accepted = 0;
         vram_lru.req_hits = 0;
         vram_lru.req_misses = 0;
         if (kv_mode == KV_MODE_O1) kv_o1.reset_req_metrics();
@@ -10316,8 +10383,17 @@ struct Qwen4RooflineEngine {
         float last_b0_lp = first_lp;
 
         if (branches == 1 && spec_draft_k > 0) {
-            // SC-051 Lossless Self-Speculative Decoding Loop (0 B Draft PCIe, Exact N5 Rollback!)
+            // SC-051 + Wave C2 CodePLD-N6 Lossless Speculative Decoding Loop (0 B Draft PCIe, Exact N5 Rollback!)
             int max_pos_limit = (kv_mode == KV_MODE_O1) ? (KV_O1_MAX_PAGES * KV_O1_PAGE_TOKENS) : max_seq;
+            if (use_code_pld && h_pld_ring != NULL) {
+                sc_code_spec_init(&code_pld, pld_ring_cap, (uint32_t)spec_draft_k);
+                for (int pi = 0; pi < P; ++pi) {
+                    sc_code_spec_ingest(&code_pld, h_pld_ring, pld_ring_cap, (uint32_t)prompt_toks[pi]);
+                }
+                sc_code_spec_ingest(&code_pld, h_pld_ring, pld_ring_cap, (uint32_t)first_tok);
+                code_pld.ctrl.epoch++;
+                hwm1_pld_ctrl_seal(&code_pld.ctrl, SC_PLD_KEY0, SC_PLD_KEY1);
+            }
             while (gen_len[0] < max_tokens && pos < max_pos_limit && active[0]) {
                 int rem_gen = max_tokens - gen_len[0];
                 int K = i_min(spec_draft_k, rem_gen - 1);
@@ -10325,9 +10401,25 @@ struct Qwen4RooflineEngine {
                 if (kv_mode == KV_MODE_O1) {
                     while (K > 0 && kv_o1.range_would_evict(pos, pos + K)) --K;
                 }
-                if (K <= 0) {
+
+                /* Wave C2 Tier-0: 16 KiB L1d CodePLD-N6 (< 350 ns, 0 GPU FLOPs) ahead of neural draft! */
+                uint32_t pld_drafts[SC_PLD_MAX_K];
+                uint32_t n_pld = 0u;
+                if (K > 0 && use_code_pld && h_pld_ring != NULL && temps[0] <= 1e-4f) {
+                    n_pld = sc_code_spec_propose(
+                        &code_pld, h_pld_ring,
+                        (code_crystal_view.verified == 1u) ? &code_crystal_view : NULL,
+                        (uint32_t)K, pld_drafts, NULL, NULL);
+                }
+
+                /* If CodePLD-N6 misses and no fast MTP-3/4 head is mounted, fall back to clean 1-token
+                 * decode instead of slow 40-layer SC-048 draft (eliminates -9.2% novel-prompt regression!). */
+                if (K <= 0 || (use_code_pld && n_pld == 0u && !mtp3.active && temps[0] <= 1e-4f)) {
                     int cur_b0_tok = cur[0];
                     forward_decode_step(1, pos++, P, cur, temps, seeds, next_toks, lps);
+                    if (mtp3.active && mtp3.d_h_cur) {
+                        CUDA_CHECK(cudaMemcpyAsync(mtp3.d_h_cur, d_x, (size_t)Q4_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+                    }
                     live_prompt_ids[P + b0_fed] = cur_b0_tok;
                     ++b0_fed;
                     live_len = P + b0_fed;
@@ -10339,6 +10431,10 @@ struct Qwen4RooflineEngine {
                     sum_lp[0] += lps[0];
                     last_b0_lp = lps[0];
                     cur[0] = nt;
+                    if (use_code_pld && h_pld_ring != NULL) {
+                        uint32_t nt_u = (uint32_t)nt;
+                        sc_code_spec_ingest_span(&code_pld, h_pld_ring, pld_ring_cap, &nt_u, 1u);
+                    }
                     if (nt == Q4_EOS_ID || nt == 248046) { active[0] = 0; break; }
                     if (gn >= 28) {
                         bool rep1 = true;
@@ -10350,19 +10446,33 @@ struct Qwen4RooflineEngine {
                     continue;
                 }
 
-                // 1. Snapshot exact pre-draft state in VRAM (~0.13 ms D2D)
-                spec_save_state(pos, K);
+                // 1. Snapshot exact pre-verify state in VRAM (~0.13 ms D2D)
+                int eff_save_k = (n_pld > 0u) ? (int)n_pld : (mtp3.active ? i_min(K, (int)mtp3.n_heads_loaded) : K);
+                spec_save_state(pos, eff_save_k);
 
-                // 2. Fast GPU draft K candidate tokens:
-                //    - Wave Q4 MTP-3 active: ~0.35 ms/draft (~1 ms total for K=3, 0 layer passes!)
-                //    - Fallback SC-048: VRAM-resident-only 40-layer draft
+                // 2. Fast Draft Cascade:
+                //    - Tier 0 (Wave C2): 16 KiB L1d CodePLD-N6 (~0.3 us, 0 GPU FLOPs, 0 spec_restore!)
+                //    - Tier 1 (Wave Q4/C2): Mounted MTP-3 / Code-MTP-4 CUDA-Graph heads (~0.25 ms/draft)
+                //    - Fallback SC-048: VRAM-resident-only 40-layer draft (only when --no-code-pld or temp > 0)
                 int verify_toks[Q4_SPEC_MAX_K + 1];
                 int draft_toks[Q4_SPEC_MAX_K];
                 float draft_qprobs[Q4_SPEC_MAX_K];
                 verify_toks[0] = cur[0];
                 int actual_K = 0;
-                if (mtp3.active) {
-                    int mtp_K = i_min(K, (int)Q4_MTP3_HEADS);
+                bool used_pld_this_round = false;
+                if (n_pld > 0u) {
+                    used_pld_this_round = true;
+                    ++code_pld_hits;
+                    for (uint32_t k = 0u; k < n_pld && actual_K < K; ++k) {
+                        int dt = (int)pld_drafts[k];
+                        draft_toks[actual_K] = dt;
+                        draft_qprobs[actual_K] = 1.0f;
+                        verify_toks[actual_K + 1] = dt;
+                        ++actual_K;
+                        if (dt == Q4_EOS_ID || dt == 248046) break;
+                    }
+                } else if (mtp3.active) {
+                    int mtp_K = i_min(K, (int)(mtp3.n_heads_loaded > 0u ? mtp3.n_heads_loaded : Q4_MTP3_HEADS));
                     for (int k = 0; k < mtp_K; ++k) {
                         int dt = 0; float dq = 1.0f;
                         forward_mtp3_draft_step(pos + k, verify_toks[k], temps[0], seeds[0], k, &dt, &dq);
@@ -10386,7 +10496,7 @@ struct Qwen4RooflineEngine {
                         ++actual_K;
                         if (dt == Q4_EOS_ID || dt == 248046) break;
                     }
-                    // 3. Bit-exact D2D restore to pre-draft state (not needed for MTP-3 since 40L state untouched!)
+                    // 3. Bit-exact D2D restore to pre-draft state (skipped for CodePLD & MTP since 40L state untouched!)
                     spec_restore_state();
                 }
 
@@ -10449,11 +10559,6 @@ struct Qwen4RooflineEngine {
                 }
 
                 // Commit HWM frame for this wave (0 B PCIe logits!)
-                if (mtp3.active && mtp3.d_h_cur) {
-                    int h_idx = i_min(n_acc, T - 1);
-                    CUDA_CHECK(cudaMemcpyAsync(mtp3.d_h_cur, d_x + (size_t)h_idx * Q4_DIM,
-                                               (size_t)Q4_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                }
                 ++wave_id;
                 kernel_commit_hwm_frame<<<1, 1, 0, stream>>>(d_ring, wave_id, 1u, unfolded_total,
                                                              touched, total_h2d_expert_bytes, total_disk_bytes, d_toks);
@@ -10461,6 +10566,11 @@ struct Qwen4RooflineEngine {
                 spec_rounds += 1;
                 spec_drafted_tokens  += (uint64_t)actual_K;
                 spec_accepted_tokens += (uint64_t)n_acc;
+                if (used_pld_this_round) {
+                    code_pld_drafted  += (uint64_t)actual_K;
+                    code_pld_accepted += (uint64_t)n_acc;
+                    sc_code_spec_observe_verify(&code_pld, (uint32_t)actual_K, (uint32_t)n_acc);
+                }
 
                 // 6. Emit accepted + correction/bonus tokens, checking EOS / repetition identically to --spec-draft 0
                 int n_emit = n_acc + 1;
@@ -10487,8 +10597,21 @@ struct Qwen4RooflineEngine {
                     }
                 }
 
+                // Sync mtp3.d_h_cur to exact consumed token index (n_fed - 1) AFTER soft-think-cap check!
+                if (mtp3.active && mtp3.d_h_cur && n_fed >= 1) {
+                    int h_idx = i_min(n_fed - 1, T - 1);
+                    CUDA_CHECK(cudaMemcpyAsync(mtp3.d_h_cur, d_x + (size_t)h_idx * Q4_DIM,
+                                               (size_t)Q4_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+                }
+
                 // 7. Bit-exact N5 DeltaNet + PLE + KV rollback to exact consumed prefix `n_fed`!
                 spec_commit_or_rollback(pos, T, n_fed);
+                if (use_code_pld && h_pld_ring != NULL && n_fed > 0) {
+                    uint32_t emit_u[Q4_SPEC_MAX_K + 1];
+                    int base_g = gen_len[0] - n_fed;
+                    for (int i = 0; i < n_fed; ++i) emit_u[i] = (uint32_t)gen_buf[base_g + i];
+                    sc_code_spec_ingest_span(&code_pld, h_pld_ring, pld_ring_cap, emit_u, (uint32_t)n_fed);
+                }
                 for (int i = 0; i < n_fed; ++i) {
                     live_prompt_ids[P + b0_fed] = verify_toks[i];
                     ++b0_fed;
@@ -11122,7 +11245,10 @@ int main(int argc, char** argv) {
     const char* q2lm_pack_file = "";
     const char* e8v_pack_file = "";
     const char* mtp3_file = "";
+    const char* code_crystal_file = "";
     const char* tokens_csv = "";
+    bool code_pld = true;
+    bool code_shortlist = false;
     int branches = 4, max_tokens = 64, max_seq = 512, max_prefill = 256, prefill_chunk = 512;
     float base_temp = 0.5f;
     float n3a_skip_eps = 0.0f;
@@ -11156,6 +11282,10 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--expert-q8") == 0) { expert_q4 = false; expert_d4 = false; expert_q2lm = false; expert_e8v = false; }
         else if ((strcmp(a, "--e8v-pack-file") == 0 || strcmp(a, "--e8v-pack") == 0) && i + 1 < argc) e8v_pack_file = argv[++i];
         else if (strcmp(a, "--mtp3-file") == 0 && i + 1 < argc) mtp3_file = argv[++i];
+        else if (strcmp(a, "--code-pld") == 0) code_pld = true;
+        else if (strcmp(a, "--no-code-pld") == 0) code_pld = false;
+        else if (strcmp(a, "--code-crystal") == 0 && i + 1 < argc) code_crystal_file = argv[++i];
+        else if (strcmp(a, "--code-shortlist") == 0) code_shortlist = true;
         else if (strcmp(a, "--n3a-skip") == 0 && i + 1 < argc) n3a_skip_eps = (float)strtod(argv[++i], NULL);
         else if (strcmp(a, "--n3a-entropy-cap") == 0 && i + 1 < argc) n3a_entropy_cap = (float)strtod(argv[++i], NULL);
         else if (strcmp(a, "--cpu-cold") == 0) { cpu_cold = true; cpu_cold_explicit = true; }
@@ -11196,7 +11326,7 @@ int main(int argc, char** argv) {
     }
 
     Qwen4RooflineEngine* eng = (Qwen4RooflineEngine*)xmalloc(sizeof(Qwen4RooflineEngine));
-    eng->init(model_dir, pack_file, q4_pack_file, branches, max_prefill, max_seq, expert_q4, kv_mode, prefill_chunk, vram_cache_mb, kv_d4, expert_d4, spec_draft_k, funnel_lm, expert_q2lm, q2lm_pack_file, cpu_cold, nvme_stream, dual_quant, think_cap, expert_e8v, e8v_pack_file, n3a_skip_eps, n3a_entropy_cap, mtp3_file);
+    eng->init(model_dir, pack_file, q4_pack_file, branches, max_prefill, max_seq, expert_q4, kv_mode, prefill_chunk, vram_cache_mb, kv_d4, expert_d4, spec_draft_k, funnel_lm, expert_q2lm, q2lm_pack_file, cpu_cold, nvme_stream, dual_quant, think_cap, expert_e8v, e8v_pack_file, n3a_skip_eps, n3a_entropy_cap, mtp3_file, code_pld, code_crystal_file, code_shortlist);
 
     if (mode == 2) {
         int* toks = NULL;

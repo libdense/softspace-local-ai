@@ -32,11 +32,23 @@
 #include "kimi_k31_session.h"
 #include "kimi_k31_h3_n3a_codec.h"
 #include "kimi_k31_h32_lattice_codec.h"
+#include "../../common/sc_code_spec_16k.h"
 
 #define KIMI_MLA_LAYERS     24U
 #define KIMI_KDA_LAYERS     69U
 #define KIMI_MAX_CTX        2048U
-#define KIMI_SPEC_MAX_CKPT_K 6U   /* Max speculative draft steps checkpointed in host RAM (0 B extra VRAM!) */
+#define KIMI_SPEC_MAX_CKPT_K 16U  /* Wave C4: Up to 16 speculative tree steps in pinned host RAM (0 B extra VRAM!) */
+
+/* Exact 80 B HWM1-authenticated cross-model external draft tree frame (Qwen4/DeepSeek -> Kimi) */
+typedef struct {
+    uint32_t magic;       /* SC_PLD_HWM1_MAGIC */
+    uint32_t daat_magic;  /* SC_PLD_DAAT_MAGIC */
+    uint32_t count;       /* 1..16 */
+    uint32_t epoch;       /* strictly monotonic anti-replay epoch */
+    uint32_t drafts[15];  /* up to 15 cross-model draft tokens (all < KIMI_VOCAB) */
+    uint32_t mac32;       /* SipHash-ARX MAC32 over bytes [0..75] (magic+daat+count+epoch+drafts) */
+} KimiHwm1ExtDraft80;
+static_assert(sizeof(KimiHwm1ExtDraft80) == 80U, "AP-2: KimiHwm1ExtDraft80 must be exact 80 B");
 
 #define CK_CUDA_RET(expr, rv) do { \
     cudaError_t _e = (expr); \
@@ -970,14 +982,19 @@ __global__ void k_kimi_mla_unabsorb_v_gate(const float *o_lat, const __half *kv_
     out[idx] = acc * d_sigmoid(g_out_proj[idx]);
 }
 
-/* 8b. Campaign D2: Exact MLA KV-Slot Compaction after Multi-Branch Speculative Tree Acceptance (0 B extra VRAM!) */
+/* 8b. Campaign D2 + Wave C4: Bounds-checked MLA KV-Slot Compaction (0 OOB near KIMI_MAX_CTX!) */
 __global__ void k_kimi_mla_compact_slot(__half *d_mla_kv, int mla_layers, uint32_t dst_pos, uint32_t src_pos) {
     int m = blockIdx.x;
     int i = threadIdx.x + blockIdx.y * blockDim.x;
-    if (m < mla_layers && i < 576) {
+    if (m < mla_layers && i < 576 && dst_pos < KIMI_MAX_CTX && src_pos < KIMI_MAX_CTX) {
         __half *layer_kv = d_mla_kv + (size_t)m * (size_t)KIMI_MAX_CTX * 576U;
         layer_kv[(size_t)dst_pos * 576U + (size_t)i] = layer_kv[(size_t)src_pos * 576U + (size_t)i];
     }
+}
+
+__global__ void k_kimi_zero_f32(float *dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = 0.0f;
 }
 
 /* 8c. Campaign D2: On-GPU Q2 Draft Head Top-B Candidate Extractor (0 B PCIe logits, 0 B stack/spills!) */
@@ -1769,7 +1786,18 @@ struct KimiK31Session {
     uint8_t        *h_spec_kda_conv_q_ckpt[KIMI_SPEC_MAX_CKPT_K];
     uint8_t        *h_spec_kda_conv_k_ckpt[KIMI_SPEC_MAX_CKPT_K];
     uint8_t        *h_spec_kda_conv_v_ckpt[KIMI_SPEC_MAX_CKPT_K];
+    uint8_t         spec_ckpt_pinned[KIMI_SPEC_MAX_CKPT_K];
+    uint32_t        spec_ckpt_cap;
     int             spec_ckpt_ready;
+    /* Wave C4: 16 KiB L1d CodePLD-N6 + HWM1 Syntax Crystal + External Cross-Model Draft Frame */
+    ScCodeSpec16K     code_pld;
+    uint32_t         *h_pld_ring;
+    uint32_t          pld_ring_cap;
+    uint8_t          *h_code_crystal_buf;
+    ScCodeCrystalView code_crystal_view;
+    uint32_t          ext_drafts[KIMI_SPEC_MAX_CKPT_K];
+    uint32_t          ext_draft_cnt;
+    uint32_t          ext_draft_last_epoch;
     uint32_t       *d_draft_top_ids;      /* [8] on-GPU Q2 draft head output (32 B!) */
     uint32_t       *h_draft_top_ids_pin;  /* [8] pinned host output (32 B!) */
     uint8_t        *h_l0_kda_save_S;      /* [3 MiB] host save of L0 KDA slice during early-exit draft (0 B VRAM!) */
@@ -2184,27 +2212,95 @@ static int kimi_prepare_layer_backbone(KimiK31Session *s, uint32_t L, const uint
     return 0;
 }
 
-/* Campaign D: Zero-VRAM Host-RAM Speculative KDA Checkpoints + Involutory N5 XOR Rewind (Lean Theorem M4) */
-static int kimi_spec_ckpt_init(KimiK31Session *s) {
-    if (s->spec_ckpt_ready) return 0;
-    for (uint32_t k = 0; k < KIMI_SPEC_MAX_CKPT_K; k++) {
-        s->h_spec_kda_S_ckpt[k]      = (uint8_t *)malloc(s->kda_S_total_bytes);
+/* Campaign D + Wave C4: Zero-VRAM Pinned Host-RAM Speculative KDA Checkpoints (lazy up to K<=16!) */
+static int kimi_spec_ckpt_init(KimiK31Session *s, uint32_t want_k = 6U) {
+    if (want_k < 1U) want_k = 1U;
+    if (want_k > KIMI_SPEC_MAX_CKPT_K) want_k = KIMI_SPEC_MAX_CKPT_K;
+    for (uint32_t k = s->spec_ckpt_cap; k < want_k; k++) {
+        /* Try pinned host RAM for 3x faster PCIe D2H/H2D DMA; clean malloc fallback if RLIMIT_MEMLOCK hit */
+        if (cudaHostAlloc((void **)&s->h_spec_kda_S_ckpt[k], s->kda_S_total_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            s->spec_ckpt_pinned[k] = 1U;
+        } else {
+            s->spec_ckpt_pinned[k] = 0U;
+            s->h_spec_kda_S_ckpt[k] = (uint8_t *)malloc(s->kda_S_total_bytes);
+        }
         s->h_spec_kda_conv_q_ckpt[k] = (uint8_t *)malloc(s->kda_conv_total_bytes);
         s->h_spec_kda_conv_k_ckpt[k] = (uint8_t *)malloc(s->kda_conv_total_bytes);
         s->h_spec_kda_conv_v_ckpt[k] = (uint8_t *)malloc(s->kda_conv_total_bytes);
         if (!s->h_spec_kda_S_ckpt[k] || !s->h_spec_kda_conv_q_ckpt[k] ||
             !s->h_spec_kda_conv_k_ckpt[k] || !s->h_spec_kda_conv_v_ckpt[k]) {
+            if (s->h_spec_kda_S_ckpt[k]) {
+                if (s->spec_ckpt_pinned[k]) cudaFreeHost(s->h_spec_kda_S_ckpt[k]);
+                else free(s->h_spec_kda_S_ckpt[k]);
+                s->h_spec_kda_S_ckpt[k] = NULL;
+            }
+            free(s->h_spec_kda_conv_q_ckpt[k]); s->h_spec_kda_conv_q_ckpt[k] = NULL;
+            free(s->h_spec_kda_conv_k_ckpt[k]); s->h_spec_kda_conv_k_ckpt[k] = NULL;
+            free(s->h_spec_kda_conv_v_ckpt[k]); s->h_spec_kda_conv_v_ckpt[k] = NULL;
             return -1;
         }
+        s->spec_ckpt_cap = k + 1U;
     }
-    size_t l0_s_b = (size_t)KIMI_NH * 16384U * sizeof(__half);
-    size_t l0_c_b = (size_t)KIMI_KDA_D * 4U * sizeof(__half);
-    s->h_l0_kda_save_S  = (uint8_t *)malloc(l0_s_b);
-    s->h_l0_kda_save_cq = (uint8_t *)malloc(l0_c_b);
-    s->h_l0_kda_save_ck = (uint8_t *)malloc(l0_c_b);
-    s->h_l0_kda_save_cv = (uint8_t *)malloc(l0_c_b);
-    if (!s->h_l0_kda_save_S || !s->h_l0_kda_save_cq || !s->h_l0_kda_save_ck || !s->h_l0_kda_save_cv) return -2;
-    s->spec_ckpt_ready = 1;
+    if (!s->spec_ckpt_ready) {
+        size_t l0_s_b = (size_t)KIMI_NH * 16384U * sizeof(__half);
+        size_t l0_c_b = (size_t)KIMI_KDA_D * 4U * sizeof(__half);
+        s->h_l0_kda_save_S  = (uint8_t *)malloc(l0_s_b);
+        s->h_l0_kda_save_cq = (uint8_t *)malloc(l0_c_b);
+        s->h_l0_kda_save_ck = (uint8_t *)malloc(l0_c_b);
+        s->h_l0_kda_save_cv = (uint8_t *)malloc(l0_c_b);
+        if (!s->h_l0_kda_save_S || !s->h_l0_kda_save_cq || !s->h_l0_kda_save_ck || !s->h_l0_kda_save_cv) return -2;
+        s->pld_ring_cap = 16384U;
+        s->h_pld_ring = (uint32_t *)calloc(s->pld_ring_cap, sizeof(uint32_t));
+        if (!s->h_pld_ring) return -2;
+        s->spec_ckpt_ready = 1;
+    }
+    return 0;
+}
+
+__global__ void k_kimi_zero_u32(uint32_t *dst, int n);
+
+/* Wave C4: Fail-closed HWM1 `.pldc.hwm1` syntax crystal attachment (tokenizer_id = 3) */
+extern "C" int jolt_kimi_session_attach_code_crystal(KimiK31Session *s, const char *crystal_path) {
+    if (!s || !crystal_path || !crystal_path[0]) return -1;
+    int cfd = open(crystal_path, O_RDONLY);
+    if (cfd < 0) return -2;
+    struct stat cst;
+    if (fstat(cfd, &cst) != 0 || cst.st_size < (off_t)sizeof(ScCodeCrystalHdr64) ||
+        cst.st_size > (off_t)(16 * 1024 * 1024)) {
+        close(cfd);
+        return -3;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)cst.st_size);
+    if (!buf) { close(cfd); return -4; }
+    ssize_t cr = read(cfd, buf, (size_t)cst.st_size);
+    close(cfd);
+    ScCodeCrystalView view;
+    if (cr != (ssize_t)cst.st_size ||
+        !hwm1_pld_crystal_verify(buf, (size_t)cst.st_size, 3U, SC_PLD_KEY0, SC_PLD_KEY1, &view)) {
+        free(buf);
+        return -5;
+    }
+    free(s->h_code_crystal_buf);
+    s->h_code_crystal_buf = buf;
+    s->code_crystal_view  = view;
+    return 0;
+}
+
+/* Wave C4: Fail-closed bidirectional HWM1 external cross-model code draft frame (anti-replay monotonic epoch!) */
+extern "C" int jolt_kimi_session_set_external_drafts(KimiK31Session *s, const uint8_t *hwm1_frame, uint32_t frame_bytes) {
+    if (!s || !hwm1_frame || frame_bytes != (uint32_t)sizeof(KimiHwm1ExtDraft80)) return -1;
+    KimiHwm1ExtDraft80 f;
+    memcpy(&f, hwm1_frame, sizeof(f));
+    if (f.magic != SC_PLD_HWM1_MAGIC || f.daat_magic != SC_PLD_DAAT_MAGIC ||
+        f.count == 0U || f.count > 15U || f.epoch <= s->ext_draft_last_epoch) return -2;
+    uint32_t full_mac = sc_pld_sponge_bytes(hwm1_frame, 76U, SC_PLD_KEY0, SC_PLD_KEY1, 0x4B494D49U);
+    if (full_mac != f.mac32) return -3;
+    for (uint32_t i = 0U; i < f.count; i++) {
+        if (f.drafts[i] >= KIMI_VOCAB) return -4;
+    }
+    for (uint32_t i = 0U; i < f.count; i++) s->ext_drafts[i] = f.drafts[i];
+    s->ext_draft_cnt = f.count;
+    s->ext_draft_last_epoch = f.epoch;
     return 0;
 }
 
@@ -2305,7 +2401,7 @@ static int kimi_n5_xor_restore_gpu_buf(KimiK31Session *s, void *d_state, const u
 }
 
 static int kimi_spec_n5_xor_restore_kda(KimiK31Session *s, uint32_t ckpt_idx) {
-    if (!s->spec_ckpt_ready || ckpt_idx >= KIMI_SPEC_MAX_CKPT_K) return -30;
+    if (!s->spec_ckpt_ready || ckpt_idx >= s->spec_ckpt_cap) return -30;
     if (kimi_n5_xor_restore_gpu_buf(s, s->d_kda_S,      s->h_spec_kda_S_ckpt[ckpt_idx],      s->kda_S_total_bytes)    != 0) return -32;
     if (kimi_n5_xor_restore_gpu_buf(s, s->d_kda_conv_q, s->h_spec_kda_conv_q_ckpt[ckpt_idx], s->kda_conv_total_bytes) != 0) return -33;
     if (kimi_n5_xor_restore_gpu_buf(s, s->d_kda_conv_k, s->h_spec_kda_conv_k_ckpt[ckpt_idx], s->kda_conv_total_bytes) != 0) return -34;
@@ -2341,10 +2437,18 @@ static int kimi_sample_final(KimiK31Session *s, int T, int n_res_blocks, int has
                                     cudaMemcpyDeviceToHost, s->stream), -12);
     }
     int out_idx = 0;
+    /* Wave C4: Batch Final RMSNorm across ALL T tokens in ONE launch (zero hot cudaMemset!) */
+    if (sample_mode == 2 && T > 1) {
+        k_kimi_rmsnorm_batched<<<T, 256, 0, s->stream>>>(
+            s->d_h, s->d_final_norm, s->d_xnorm, (int)KIMI_H, (int)KIMI_H, (int)KIMI_H, KIMI_RMS_EPS);
+    }
     for (int t = t_start; t < T; t++, out_idx++) {
         uint32_t sample_pos = base_pos + (uint32_t)t;
-        k_kimi_rmsnorm_batched<<<1, 256, 0, s->stream>>>(
-            s->d_h + (size_t)t * KIMI_H, s->d_final_norm, s->d_xnorm, (int)KIMI_H, (int)KIMI_H, (int)KIMI_H, KIMI_RMS_EPS);
+        float *xnorm_t = (sample_mode == 2 && T > 1) ? (s->d_xnorm + (size_t)t * KIMI_H) : s->d_xnorm;
+        if (!(sample_mode == 2 && T > 1)) {
+            k_kimi_rmsnorm_batched<<<1, 256, 0, s->stream>>>(
+                s->d_h + (size_t)t * KIMI_H, s->d_final_norm, xnorm_t, (int)KIMI_H, (int)KIMI_H, (int)KIMI_H, KIMI_RMS_EPS);
+        }
 
         if (params && params->exact_lm_head) {
             float best_v = -1e30f;
@@ -2357,7 +2461,7 @@ static int kimi_sample_final(KimiK31Session *s, int T, int n_res_blocks, int has
                 CK_CUDA_RET(cudaMemcpyAsync(s->d_funnel_ids, s->h_funnel_ids_pin, (size_t)take * sizeof(uint32_t), cudaMemcpyHostToDevice, s->stream), -13);
                 CK_CUDA_RET(cudaMemcpyAsync(s->d_s2_q8, s->h_s2_q8_pin, (size_t)take * KIMI_H, cudaMemcpyHostToDevice, s->stream), -13);
                 CK_CUDA_RET(cudaMemcpyAsync(s->d_s2_sc, s->h_s2_sc_pin, (size_t)take * sizeof(float), cudaMemcpyHostToDevice, s->stream), -13);
-                k_kimi_lm_head_s2_q8<<<(take + 7) / 8, 256, 0, s->stream>>>(s->d_s2_q8, s->d_s2_sc, s->d_xnorm, s->d_s2_logits, (int)take);
+                k_kimi_lm_head_s2_q8<<<(take + 7) / 8, 256, 0, s->stream>>>(s->d_s2_q8, s->d_s2_sc, xnorm_t, s->d_s2_logits, (int)take);
                 k_kimi_gpu_sample_shortlist<<<1, 1, 0, s->stream>>>(
                     s->d_s2_logits, s->d_funnel_ids, (int)take,
                     s->d_recent_toks, (n_recent > 64) ? 64 : n_recent,
@@ -2372,10 +2476,10 @@ static int kimi_sample_final(KimiK31Session *s, int T, int n_res_blocks, int has
             if (out_logit) out_logit[out_idx] = best_v;
         } else {
             k_kimi_funnel_scout_2bit_f32<<<(KIMI_VOCAB + 7) / 8, 256, 0, s->stream>>>(
-                s->d_funnel_q2, s->d_funnel_sc, s->d_xnorm, s->d_funnel_scores, (int)KIMI_VOCAB);
+                s->d_funnel_q2, s->d_funnel_sc, xnorm_t, s->d_funnel_scores, (int)KIMI_VOCAB);
             k_kimi_funnel_minmax<<<1, 256, 0, s->stream>>>(s->d_funnel_scores, (int)KIMI_VOCAB, s->d_funnel_minmax);
-            CK_CUDA_RET(cudaMemsetAsync(s->d_funnel_hist, 0, 2048U * sizeof(uint32_t), s->stream), -14);
-            CK_CUDA_RET(cudaMemsetAsync(s->d_funnel_cnt,  0, sizeof(uint32_t), s->stream), -14);
+            k_kimi_zero_u32<<<(2048U + 255U) / 256U, 256, 0, s->stream>>>(s->d_funnel_hist, 2048);
+            k_kimi_zero_u32<<<1, 1, 0, s->stream>>>(s->d_funnel_cnt, 1);
             k_kimi_funnel_hist<<<(KIMI_VOCAB + 255) / 256, 256, 0, s->stream>>>(
                 s->d_funnel_scores, (int)KIMI_VOCAB, s->d_funnel_minmax, s->d_funnel_hist);
             k_kimi_funnel_thresh<<<1, 1, 0, s->stream>>>(s->d_funnel_hist, s->d_funnel_minmax, (int)KIMI_FUNNEL_TARGET, s->d_funnel_thresh);
@@ -2399,7 +2503,7 @@ static int kimi_sample_final(KimiK31Session *s, int T, int n_res_blocks, int has
             }
             CK_CUDA_RET(cudaMemcpyAsync(s->d_s2_q8, s->h_s2_q8_pin, (size_t)cnt * KIMI_H, cudaMemcpyHostToDevice, s->stream), -15);
             CK_CUDA_RET(cudaMemcpyAsync(s->d_s2_sc, s->h_s2_sc_pin, (size_t)cnt * sizeof(float), cudaMemcpyHostToDevice, s->stream), -15);
-            k_kimi_lm_head_s2_q8<<<(cnt + 7) / 8, 256, 0, s->stream>>>(s->d_s2_q8, s->d_s2_sc, s->d_xnorm, s->d_s2_logits, (int)cnt);
+            k_kimi_lm_head_s2_q8<<<(cnt + 7) / 8, 256, 0, s->stream>>>(s->d_s2_q8, s->d_s2_sc, xnorm_t, s->d_s2_logits, (int)cnt);
             k_kimi_gpu_sample_shortlist<<<1, 1, 0, s->stream>>>(
                 s->d_s2_logits, s->d_funnel_ids, (int)cnt,
                 s->d_recent_toks, (n_recent > 64) ? 64 : n_recent,
@@ -2507,7 +2611,7 @@ static int kimi_forward_chunk(KimiK31Session *s, const uint32_t *token_ids, int 
             for (int t = 0; t < T; t++) {
                 /* Multi-branch speculative tree fork: restore parent KDA slice when parent != t - 1! */
                 if (tree_parents && s->spec_ckpt_ready && t > 0 && tree_parents[t] != (uint16_t)(t - 1) &&
-                    tree_parents[t] < (uint16_t)KIMI_SPEC_MAX_CKPT_K) {
+                    tree_parents[t] < (uint16_t)s->spec_ckpt_cap) {
                     uint16_t pid = tree_parents[t];
                     CK_CUDA_RET(cudaMemcpyAsync(S_ptr, s->h_spec_kda_S_ckpt[pid] + (size_t)kidx * s_layer_b, s_layer_b, cudaMemcpyHostToDevice, s->stream), -17);
                     CK_CUDA_RET(cudaMemcpyAsync(s->d_kda_conv_q + conv_off, s->h_spec_kda_conv_q_ckpt[pid] + (size_t)kidx * c_layer_b, c_layer_b, cudaMemcpyHostToDevice, s->stream), -17);
@@ -2530,7 +2634,7 @@ static int kimi_forward_chunk(KimiK31Session *s, const uint32_t *token_ids, int 
                     (const float *)(dl + ld->off_dt_bias_f32),
                     (const float *)(dl + ld->off_o_norm_f32),
                     S_ptr, ot);
-                if (capture_spec_ckpt && s->spec_ckpt_ready && t < T - 1 && t < (int)KIMI_SPEC_MAX_CKPT_K) {
+                if (capture_spec_ckpt && s->spec_ckpt_ready && t < T - 1 && t < (int)s->spec_ckpt_cap) {
                     CK_CUDA_RET(cudaMemcpyAsync(s->h_spec_kda_S_ckpt[t] + (size_t)kidx * s_layer_b, S_ptr, s_layer_b, cudaMemcpyDeviceToHost, s->stream), -16);
                     CK_CUDA_RET(cudaMemcpyAsync(s->h_spec_kda_conv_q_ckpt[t] + (size_t)kidx * c_layer_b, s->d_kda_conv_q + conv_off, c_layer_b, cudaMemcpyDeviceToHost, s->stream), -16);
                     CK_CUDA_RET(cudaMemcpyAsync(s->h_spec_kda_conv_k_ckpt[t] + (size_t)kidx * c_layer_b, s->d_kda_conv_k + conv_off, c_layer_b, cudaMemcpyDeviceToHost, s->stream), -16);
@@ -2650,7 +2754,10 @@ static int kimi_forward_chunk(KimiK31Session *s, const uint32_t *token_ids, int 
                 kimi_bb_gemm(s, dl, &ld->mlp_down,    s->d_mlp_mid, s->d_mlp_out, KIMI_H, KIMI_SH_I, T, ty_blocks, 0);
                 kimi_bb_gemm(s, dl, &ld->routed_down, s->d_xnorm, s->d_x_lat, KIMI_LAT_H, KIMI_H, T, ty_blocks, 0);
             }
-            CK_CUDA_RET(cudaMemsetAsync(s->d_y_lat, 0, (size_t)T * KIMI_LAT_H * sizeof(float), s->stream), -6);
+            {
+                int n_yl = T * (int)KIMI_LAT_H;
+                k_kimi_zero_f32<<<(n_yl + 255) / 256, 256, 0, s->stream>>>(s->d_y_lat, n_yl);
+            }
 
             /* 3. Verify ALL T Highwayman HWM1 Router Frames on CPU */
             CK_CUDA_RET(cudaEventSynchronize(s->ev_router_d2h), -7);
@@ -3915,12 +4022,15 @@ extern "C" void jolt_kimi_session_destroy(KimiK31Session *s) {
     free(s->h_l0_kda_save_cq);
     free(s->h_l0_kda_save_ck);
     free(s->h_l0_kda_save_cv);
-    for (uint32_t k = 0; k < KIMI_SPEC_MAX_CKPT_K; k++) {
-        free(s->h_spec_kda_S_ckpt[k]);
+    for (uint32_t k = 0; k < s->spec_ckpt_cap; k++) {
+        if (s->spec_ckpt_pinned[k]) cudaFreeHost(s->h_spec_kda_S_ckpt[k]);
+        else free(s->h_spec_kda_S_ckpt[k]);
         free(s->h_spec_kda_conv_q_ckpt[k]);
         free(s->h_spec_kda_conv_k_ckpt[k]);
         free(s->h_spec_kda_conv_v_ckpt[k]);
     }
+    free(s->h_pld_ring);
+    free(s->h_code_crystal_buf);
     if (s->d_kda_S) cudaFree(s->d_kda_S);
     if (s->d_kda_conv_q) cudaFree(s->d_kda_conv_q);
     if (s->d_kda_conv_k) cudaFree(s->d_kda_conv_k);
@@ -3999,7 +4109,7 @@ extern "C" int jolt_kimi_session_decode(KimiK31Session *s,
         if (jolt_kimi_session_set_expert_mode(s, p.expert_fmt_mode) != 0) return -2;
     }
     if (p.spec_draft_k > 0) {
-        if (kimi_spec_ckpt_init(s) != 0) return -3;
+        if (kimi_spec_ckpt_init(s, (uint32_t)p.spec_draft_k) != 0) return -3;
     }
 
     KimiRunStats st;
@@ -4050,6 +4160,14 @@ extern "C" int jolt_kimi_session_decode(KimiK31Session *s,
         fprintf(stderr, "[kimi_k31] decode 1/%d tok=%u logit=%.2f (from prefill)\n", gen, next_tok, top_logit);
         fflush(stderr);
     }
+    const int use_pld = (p.spec_draft_k > 0 && !p.disable_code_pld && s->h_pld_ring != NULL);
+    if (use_pld) {
+        sc_code_spec_init(&s->code_pld, s->pld_ring_cap, (uint32_t)KIMI_SPEC_MAX_CKPT_K);
+        sc_code_spec_ingest_span(&s->code_pld, s->h_pld_ring, s->pld_ring_cap, prompt_ids, (uint32_t)prompt_len);
+        if (max_new_tokens > 0) {
+            sc_code_spec_ingest_span(&s->code_pld, s->h_pld_ring, s->pld_ring_cap, &next_tok, 1U);
+        }
+    }
     while (gen < max_new_tokens && next_tok != p.eos_token_id && next_tok != 163585U) {
         int rem = max_new_tokens - gen;
         int k_req = (p.spec_draft_k > 0 && p.temperature <= 1e-4f && rem >= 2) ? p.spec_draft_k : 0;
@@ -4057,13 +4175,33 @@ extern "C" int jolt_kimi_session_decode(KimiK31Session *s,
         if (k_req > rem - 1) k_req = rem - 1;
 
         uint32_t drafts[KIMI_SPEC_MAX_DRAFT];
-        int n_t1 = (k_req > 0) ? kimi_spec_propose_drafts(hist, hist_len, k_req, drafts) : 0;
+        uint32_t alt_drafts[KIMI_SPEC_MAX_DRAFT];
+        uint32_t alt_len = 0U;
+        int n_t1 = 0;
+        int used_ext = 0;
+        if (k_req > 0) {
+            if (s->ext_draft_cnt > 0U) {
+                /* Wave C4: Authenticated HWM1 external cross-model drafter (Qwen4 / DeepSeek -> Kimi!) */
+                n_t1 = ((int)s->ext_draft_cnt < k_req) ? (int)s->ext_draft_cnt : k_req;
+                for (int i = 0; i < n_t1; i++) drafts[i] = s->ext_drafts[i];
+                s->ext_draft_cnt = 0U;
+                used_ext = 1;
+            } else if (use_pld) {
+                n_t1 = (int)sc_code_spec_propose(
+                    &s->code_pld, s->h_pld_ring,
+                    (s->code_crystal_view.verified == 1U) ? &s->code_crystal_view : NULL,
+                    (uint32_t)k_req, drafts, alt_drafts, &alt_len);
+                if (n_t1 > 0) st.code_pld_hits++;
+            } else {
+                n_t1 = kimi_spec_propose_drafts(hist, hist_len, k_req, drafts);
+            }
+        }
 
         if (k_req > 0) {
-            /* Campaign D + Deliverable #2: Unified Multi-Branch ScCavityTree16K Speculative Tree!
-             * - Tier 1: Exact N-Gram / XTML Dual-Side Predictor (primary chain)
-             * - Tier 2: On-GPU Lightweight Q2 Early-Exit L0 Draft Head (competing sibling branches for freeform text!)
-             * - Verified in ONE single-sweep 93-layer pass with exact MLA tree-mask + KDA parent branching! */
+            /* Campaign D + Wave C4: Unified Multi-Branch ScCavityTree16K Speculative Tree (K<=16)!
+             * - Tier 0: 16 KiB L1d CodePLD-N6 primary chain + 2-way competing sibling code fork!
+             * - Tier 2: On-GPU Lightweight Q2 Early-Exit L0 Draft Head (freeform sibling branches)
+             * - Verified in ONE single-sweep 93-layer pass with exact MLA tree-mask + pinned KDA N5 checkpoints! */
             double ts0 = kimi_now_ms();
             s->spec_epoch++;
             kimi_spec_tree_init(&s->spec_tree, &s->spec_node_cnt, s->spec_epoch, 0x5EC0U);
@@ -4077,12 +4215,14 @@ extern "C" int jolt_kimi_session_decode(KimiK31Session *s,
             tree_anc[0]     = 1U;
             int T = 1;
 
-            /* 1. Fork Tier 1 primary chain (if available) */
-            int t1_use = n_t1;
-            int reserve_q2 = (k_req >= 3 && n_t1 > 0) ? 1 : 0;
-            if (t1_use > k_req - reserve_q2) t1_use = k_req - reserve_q2;
+            /* 1. Fork Tier 0/1 primary chain */
+            int t1_want = n_t1;
+            int reserve_alt = (alt_len > 0U && k_req >= 4) ? ((alt_len > 3U) ? 3 : (int)alt_len) : 0;
+            int reserve_q2  = (k_req >= 3 && n_t1 > 0 && reserve_alt == 0) ? 1 : 0;
+            if (t1_want > k_req - reserve_alt - reserve_q2) t1_want = k_req - reserve_alt - reserve_q2;
             uint16_t par = 0U;
-            for (int d = 0; d < t1_use && T <= k_req; d++) {
+            int t1_forked = 0;
+            for (int d = 0; d < t1_want && T <= k_req; d++) {
                 int32_t nid = kimi_spec_tree_fork(&s->spec_tree, &s->spec_node_cnt, par, drafts[d], (uint16_t)T, s->spec_epoch, 0x5EC0U);
                 if (nid < 0) break;
                 const KimiSpecTreeNode64 *nd = &s->spec_tree.nodes[nid];
@@ -4092,7 +4232,29 @@ extern "C" int jolt_kimi_session_decode(KimiK31Session *s,
                 tree_anc[T]     = kimi_spec_tree_anc_mask(&s->spec_tree, (uint32_t)nid);
                 par             = (uint16_t)nid;
                 T++;
+                t1_forked++;
             }
+
+            /* 1b. Wave C4: Fork competing 2-way CodePLD-N6 sibling continuation branch from root 0! */
+            int alt_forked = 0;
+            if (alt_len > 0U && T <= k_req) {
+                uint16_t alt_par = 0U;
+                for (uint32_t d = 0U; d < alt_len && T <= k_req; d++) {
+                    if (d == 0U && t1_forked > 0 && alt_drafts[0] == drafts[0]) break;
+                    int32_t nid = kimi_spec_tree_fork(&s->spec_tree, &s->spec_node_cnt, alt_par, alt_drafts[d], (uint16_t)T, s->spec_epoch, 0x5EC0U);
+                    if (nid < 0) break;
+                    const KimiSpecTreeNode64 *nd = &s->spec_tree.nodes[nid];
+                    if (kimi_spec_node_mac32(nd, 0x5EC0U) != nd->pass_h_mac) return -18;
+                    batch_in[T]     = alt_drafts[d];
+                    tree_parents[T] = alt_par;
+                    tree_anc[T]     = kimi_spec_tree_anc_mask(&s->spec_tree, (uint32_t)nid);
+                    alt_par         = (uint16_t)nid;
+                    T++;
+                    alt_forked++;
+                }
+                if (alt_forked > 0) st.code_pld_forks++;
+            }
+            int pld_node_end = 1 + t1_forked + alt_forked;
 
             /* 2. Fork Tier 2 On-GPU Q2 Early-Exit L0 Draft Branches (freeform coverage, < 20 ms, 0 B extra VRAM!) */
             if (T <= k_req) {
@@ -4164,10 +4326,11 @@ extern "C" int jolt_kimi_session_decode(KimiK31Session *s,
 
             /* Exact MLA KV compaction + Involutory N5 XOR KDA rewind to winning leaf (0 B extra VRAM, memcmp == 0!) */
             int win_leaf = win_path[accept_len - 1];
+            uint32_t compact_base = (base_pos + (uint32_t)T > KIMI_MAX_CTX) ? (KIMI_MAX_CTX - (uint32_t)T) : base_pos;
             for (int j = 0; j < accept_len; j++) {
                 if (win_path[j] != j) {
                     k_kimi_mla_compact_slot<<<dim3(s->num_mla_layers, 3), 256, 0, s->stream>>>(
-                        s->d_mla_kv, (int)s->num_mla_layers, base_pos + (uint32_t)j, base_pos + (uint32_t)win_path[j]);
+                        s->d_mla_kv, (int)s->num_mla_layers, compact_base + (uint32_t)j, compact_base + (uint32_t)win_path[j]);
                 }
             }
             if (win_leaf != T - 1) {
@@ -4175,9 +4338,24 @@ extern "C" int jolt_kimi_session_decode(KimiK31Session *s,
                 if (rrc != 0) return rrc;
                 st.spec_n5_rewinds++;
             }
-            s->seq_pos = base_pos + (uint32_t)accept_len;
-            fprintf(stderr, "[kimi_k31] spec_tree_sweep T=%d (t1=%d q2=%d) accepted=%d/%d (+%d tokens in %.1fs -> %.3f tok/s!) rewinds=%llu hits(V/R/NV/H)=%llu/%llu/%llu/%llu\n",
-                    T, t1_use, n_draft - t1_use, accept_len - 1, n_draft, accept_len, (kimi_now_ms() - ts0) * 1e-3,
+            s->last_h_idx = (uint32_t)win_leaf;
+            s->seq_pos = compact_base + (uint32_t)accept_len;
+            if (use_pld && accept_len > 0) {
+                uint32_t em_buf[KIMI_SPEC_MAX_CKPT_K + 1];
+                int n_em = (gen >= accept_len) ? accept_len : gen;
+                for (int j = 0; j < n_em; j++) em_buf[j] = out_tokens[gen - n_em + j];
+                sc_code_spec_ingest_span(&s->code_pld, s->h_pld_ring, s->pld_ring_cap, em_buf, (uint32_t)n_em);
+                if (!used_ext && t1_forked > 0) {
+                    /* Attribute ONLY genuine CodePLD primary/alt branch acceptances (never Q2 or external wins!) */
+                    int pld_won = (accept_len > 1 && win_path[1] >= 1 && win_path[1] < pld_node_end);
+                    uint32_t pld_prop_cnt = (uint32_t)((pld_won && win_path[1] > t1_forked) ? alt_forked : t1_forked);
+                    uint32_t pld_acc_cnt  = pld_won ? (uint32_t)(accept_len - 1) : 0U;
+                    sc_code_spec_observe_verify(&s->code_pld, pld_prop_cnt, pld_acc_cnt);
+                }
+            }
+            int q2_forked = n_draft - t1_forked - alt_forked;
+            fprintf(stderr, "[kimi_k31] spec_tree_sweep T=%d (t1=%d alt=%d q2=%d) accepted=%d/%d (+%d tokens in %.1fs -> %.3f tok/s!) rewinds=%llu hits(V/R/NV/H)=%llu/%llu/%llu/%llu\n",
+                    T, t1_forked, alt_forked, q2_forked, accept_len - 1, n_draft, accept_len, (kimi_now_ms() - ts0) * 1e-3,
                     (double)accept_len / ((kimi_now_ms() - ts0) * 1e-3 + 1e-9),
                     (unsigned long long)st.spec_n5_rewinds,
                     (unsigned long long)st.vram_exp_hits, (unsigned long long)st.ram_exp_hits,
@@ -5293,6 +5471,7 @@ int main(int argc, char **argv) {
     const char *nvme_path = NULL;
     const char *ssd2_path = NULL;
     const char *pimg_bb_path = NULL;
+    const char *code_crystal_path = NULL;
     const char *prompt_s  = "163584,9707,11,358";
     int max_tokens = 16;
     int ram_gb = 38;
@@ -5301,6 +5480,7 @@ int main(int argc, char **argv) {
     int flush_nvme = 0;
     int spec_draft_k = 0;
     int expert_mode = 0;
+    int disable_code_pld = 0;
     float temp = 0.0f;
 
     for (int i = 1; i < argc; i++) {
@@ -5313,11 +5493,13 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--nvme-gb") == 0 && i + 1 < argc) nvme_gb = atoi(argv[++i]);
         else if (strcmp(argv[i], "--flush-nvme") == 0) flush_nvme = 1;
         else if (strcmp(argv[i], "--prompt-ids") == 0 && i + 1 < argc) prompt_s = argv[++i];
-        else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) { max_tokens = atoi(argv[++i]); if (max_tokens > 512) max_tokens = 512; if (max_tokens < 1) max_tokens = 1; }
         else if (strcmp(argv[i], "--ram-gb") == 0 && i + 1 < argc) ram_gb = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)strtod(argv[++i], NULL);
         else if (strcmp(argv[i], "--lm-head-exact") == 0) exact_lm = 1;
         else if (strcmp(argv[i], "--spec-draft-k") == 0 && i + 1 < argc) spec_draft_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--code-crystal") == 0 && i + 1 < argc) code_crystal_path = argv[++i];
+        else if (strcmp(argv[i], "--no-code-pld") == 0) disable_code_pld = 1;
         else if (strcmp(argv[i], "--expert-mode") == 0 && i + 1 < argc) expert_mode = atoi(argv[++i]);
     }
     if (!wp2_path || !model_dir) {
@@ -5341,8 +5523,14 @@ int main(int argc, char **argv) {
     if (nvme_path) (void)jolt_kimi_session_attach_nvme_cache(s, nvme_path, nvme_gb);
     if (ssd2_path) (void)jolt_kimi_session_attach_ssd2_cache(s, ssd2_path);
     if (pimg_bb_path) (void)jolt_kimi_session_attach_pimg_backbone(s, pimg_bb_path);
+    if (code_crystal_path && jolt_kimi_session_attach_code_crystal(s, code_crystal_path) != 0) {
+        fprintf(stderr, "FATAL: Fail-closed HWM1 crystal verification failed for %s\n", code_crystal_path);
+        jolt_kimi_session_destroy(s);
+        return 4;
+    }
 
     KimiSampleParams p;
+    memset(&p, 0, sizeof(p));
     p.temperature     = temp;
     p.top_p           = 0.95f;
     p.rep_penalty     = 1.0f;
@@ -5351,6 +5539,7 @@ int main(int argc, char **argv) {
     p.exact_lm_head   = exact_lm;
     p.spec_draft_k    = spec_draft_k;
     p.expert_fmt_mode = expert_mode;
+    p.disable_code_pld = disable_code_pld;
 
     uint32_t out_toks[512];
     int ngen = 0;
@@ -5362,7 +5551,7 @@ int main(int argc, char **argv) {
     if (nvme_path && flush_nvme) promoted = jolt_kimi_session_flush_nvme_cache(s);
 
     double dec_tok_s = (st.decode_ms > 0.0 && ngen > 1) ? ((double)(ngen - 1) * 1000.0 / st.decode_ms) : 0.0;
-    printf("{\"ok\":true,\"layers\":%u,\"prompt_tokens\":%d,\"generated\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"decode_tok_s\":%.4f,\"backbone_h2d_ms\":%.1f,\"nvme_io_ms\":%.1f,\"expert_io_ms\":%.1f,\"funnel_lm_ms\":%.2f,\"vram_exp_hits\":%llu,\"ram_exp_hits\":%llu,\"nvme_exp_hits\":%llu,\"hdd_exp_reads\":%llu,\"nvme_promoted\":%d,\"hwm1_frames_verified\":%llu,\"vram_used_mib\":%.1f,\"pcie_logits_bytes\":%llu,\"hot_disk_write_delta\":%llu,\"spec_drafts_proposed\":%llu,\"spec_drafts_accepted\":%llu,\"spec_verify_sweeps\":%llu,\"spec_n5_rewinds\":%llu,\"vac_blocks_skipped\":%llu,\"tokens\":[",
+    printf("{\"ok\":true,\"layers\":%u,\"prompt_tokens\":%d,\"generated\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"decode_tok_s\":%.4f,\"backbone_h2d_ms\":%.1f,\"nvme_io_ms\":%.1f,\"expert_io_ms\":%.1f,\"funnel_lm_ms\":%.2f,\"vram_exp_hits\":%llu,\"ram_exp_hits\":%llu,\"nvme_exp_hits\":%llu,\"hdd_exp_reads\":%llu,\"nvme_promoted\":%d,\"hwm1_frames_verified\":%llu,\"vram_used_mib\":%.1f,\"pcie_logits_bytes\":%llu,\"hot_disk_write_delta\":%llu,\"spec_drafts_proposed\":%llu,\"spec_drafts_accepted\":%llu,\"spec_verify_sweeps\":%llu,\"spec_n5_rewinds\":%llu,\"vac_blocks_skipped\":%llu,\"code_pld_hits\":%llu,\"code_pld_forks\":%llu,\"tokens\":[",
            s->hdr.num_layers, plen, ngen, st.prefill_ms, st.decode_ms, dec_tok_s,
            st.backbone_h2d_ms, st.nvme_io_ms, st.expert_io_ms, st.funnel_lm_ms,
            (unsigned long long)st.vram_exp_hits, (unsigned long long)st.ram_exp_hits,
@@ -5372,7 +5561,8 @@ int main(int argc, char **argv) {
            (unsigned long long)st.pcie_logits_bytes, (unsigned long long)st.hot_disk_write_delta,
            (unsigned long long)st.spec_drafts_proposed, (unsigned long long)st.spec_drafts_accepted,
            (unsigned long long)st.spec_verify_sweeps, (unsigned long long)st.spec_n5_rewinds,
-           (unsigned long long)st.vac_blocks_skipped);
+           (unsigned long long)st.vac_blocks_skipped,
+           (unsigned long long)st.code_pld_hits, (unsigned long long)st.code_pld_forks);
     for (int i = 0; i < ngen; i++) printf("%s%u", i ? "," : "", out_toks[i]);
     printf("]}\n");
 

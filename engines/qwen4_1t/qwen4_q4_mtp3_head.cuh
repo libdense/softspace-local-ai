@@ -32,6 +32,7 @@
 #define Q4_MTP3_DIM         2048u
 #define Q4_MTP3_RANK        384u
 #define Q4_MTP3_HEADS       3u
+#define Q4_MTP_MAX_HEADS    4u /* Wave C2: supports both 3-head MTP-3 and 4-head Code-MTP-4 */
 
 /* Exact 64 B HWM1 Header for `.mtp3.hwm1` draft weights */
 typedef struct {
@@ -61,9 +62,20 @@ static inline uint32_t q4_mtp3_imp3_mac32(const uint8_t* data, size_t nbytes, ui
     return h ^ (h >> 16u);
 }
 
+static __device__ __forceinline__ float q4_mtp_ldg_bf16(const __nv_bfloat16* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __bfloat162float(__ldg(ptr));
+#else
+    unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+    __nv_bfloat16 v;
+    memcpy(&v, &raw, sizeof(v));
+    return __bfloat162float(v);
+#endif
+}
+
 /* Kernel 1: Fused z = SiLU(W_uh @ h_cur + W_ue @ e_tok)
- * Grid: (rank + 3) / 4, Block: 128 (4 warps, 1 warp = 1 rank row, 0 B stack!) */
-__global__ void __launch_bounds__(128, 4) kernel_q4_mtp3_up_silu(
+ * Grid: (rank + 3) / 4, Block: 128 (4 warps, 2 CTAs/SM <= 32 KiB shmem for sm_75 & sm_86, 0 B stack!) */
+__global__ void __launch_bounds__(128, 2) kernel_q4_mtp3_up_silu(
     const __nv_bfloat16* __restrict__ d_h,
     const __nv_bfloat16* __restrict__ d_e,
     const __half* __restrict__ d_w_uh, /* [rank, dim] */
@@ -74,8 +86,8 @@ __global__ void __launch_bounds__(128, 4) kernel_q4_mtp3_up_silu(
     __shared__ float sh_h[Q4_MTP3_DIM];
     __shared__ float sh_e[Q4_MTP3_DIM];
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        sh_h[i] = __bfloat162float(__ldg(d_h + i));
-        sh_e[i] = __bfloat162float(__ldg(d_e + i));
+        sh_h[i] = q4_mtp_ldg_bf16(d_h + i);
+        sh_e[i] = q4_mtp_ldg_bf16(d_e + i);
     }
     __syncthreads();
 
@@ -131,7 +143,7 @@ __global__ void __launch_bounds__(128, 4) kernel_q4_mtp3_down_res(
         acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
     }
     if (lane == 0) {
-        d_raw_out[d] = __bfloat162float(__ldg(d_h_in + d)) + acc;
+        d_raw_out[d] = q4_mtp_ldg_bf16(d_h_in + d) + acc;
     }
 }
 
@@ -161,32 +173,59 @@ __global__ void kernel_q4_mtp3_norm_bf16(
     }
 }
 
-/* Host/GPU container for mounted 3-head MTP-3 module (~13.5 MiB single N2/T-N2 slab, zero STL!) */
+/* Host/GPU container for mounted 3- or 4-head MTP module (~13.5-18 MiB single N2/T-N2 slab, zero STL!) */
 struct Q4Mtp3Runtime {
     bool           active;
+    uint32_t       n_heads_loaded;
     Q4Mtp3Hdr64    hdr;
     uint8_t*       d_slab;
-    __half*        d_w_uh[Q4_MTP3_HEADS];
-    __half*        d_w_ue[Q4_MTP3_HEADS];
-    __half*        d_w_d[Q4_MTP3_HEADS];
-    float*         d_norm_g[Q4_MTP3_HEADS];
+    __half*        d_w_uh[Q4_MTP_MAX_HEADS];
+    __half*        d_w_ue[Q4_MTP_MAX_HEADS];
+    __half*        d_w_d[Q4_MTP_MAX_HEADS];
+    float*         d_norm_g[Q4_MTP_MAX_HEADS];
     __nv_bfloat16* d_h_cur;
     __nv_bfloat16* d_e_tok;
     float*         d_z;
     float*         d_raw;
+    cudaGraphExec_t graph_exec[Q4_MTP_MAX_HEADS];
+    bool           graph_ready[Q4_MTP_MAX_HEADS];
+    bool           graph_failed[Q4_MTP_MAX_HEADS];
 
     void init_empty(void) {
         memset(this, 0, sizeof(*this));
     }
 
+    void destroy(void) {
+        for (uint32_t k = 0; k < Q4_MTP_MAX_HEADS; ++k) {
+            if (graph_ready[k] && graph_exec[k]) {
+                cudaGraphExecDestroy(graph_exec[k]);
+            }
+            graph_exec[k] = NULL;
+            graph_ready[k] = false;
+            graph_failed[k] = false;
+        }
+        if (d_slab) {
+            cudaFree(d_slab);
+            d_slab = NULL;
+        }
+        active = false;
+        n_heads_loaded = 0u;
+    }
+
     bool load_from_file(const char* path, cudaStream_t stream) {
         if (!path || !path[0]) return false;
-        int fd = open(path, O_RDONLY);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
         Q4Mtp3Hdr64 h;
-        if (read(fd, &h, sizeof(h)) != (ssize_t)sizeof(h)) { close(fd); return false; }
+        size_t hgot = 0;
+        while (hgot < sizeof(h)) {
+            ssize_t r = read(fd, reinterpret_cast<uint8_t*>(&h) + hgot, sizeof(h) - hgot);
+            if (r <= 0) { close(fd); return false; }
+            hgot += (size_t)r;
+        }
         if (h.magic != Q4_MTP3_MAGIC || h.kind != Q4_MTP3_KIND || h.version != 1u ||
-            h.dim != Q4_MTP3_DIM || h.rank != Q4_MTP3_RANK || h.n_heads != Q4_MTP3_HEADS) {
+            h.dim != Q4_MTP3_DIM || h.rank != Q4_MTP3_RANK ||
+            h.n_heads < 1u || h.n_heads > Q4_MTP_MAX_HEADS) {
             close(fd); return false;
         }
         const size_t uh_bytes = (size_t)h.rank * h.dim * sizeof(__half);
@@ -212,18 +251,26 @@ struct Q4Mtp3Runtime {
         /* Fail-closed inbound HWM1 IMP-3 MAC32 verification BEFORE touching GPU memory! */
         uint32_t mac = q4_mtp3_imp3_mac32(hbuf, expect_payload, 0x50F759ACu);
         if (mac != h.imp3_mac32) {
-            fprintf(stderr, "FATAL: MTP-3 inbound HWM1 IMP-3 MAC32 mismatch (0x%08x != 0x%08x)!\n", mac, h.imp3_mac32);
+            fprintf(stderr, "FATAL: MTP inbound HWM1 IMP-3 MAC32 mismatch (0x%08x != 0x%08x)!\n", mac, h.imp3_mac32);
             free(hbuf);
             return false;
         }
 
-        /* Single contiguous T-N2 VRAM slab allocation (zero per-head cudaMalloc inside loops!) */
+        /* Single contiguous T-N2 VRAM slab allocation (checked fail-closed on OOM!) */
         const size_t scratch_bytes = (size_t)h.dim * 2u * sizeof(__nv_bfloat16)
                                    + ((size_t)h.rank + (size_t)h.dim) * sizeof(float);
-        if (!d_slab) {
-            cudaMalloc(&d_slab, expect_payload + scratch_bytes);
+        destroy();
+        if (cudaMalloc(&d_slab, expect_payload + scratch_bytes) != cudaSuccess || !d_slab) {
+            d_slab = NULL;
+            free(hbuf);
+            return false;
         }
-        cudaMemcpyAsync(d_slab, hbuf, expect_payload, cudaMemcpyHostToDevice, stream);
+        if (cudaMemcpyAsync(d_slab, hbuf, expect_payload, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            destroy();
+            free(hbuf);
+            return false;
+        }
         uint8_t* p = d_slab;
         for (uint32_t k = 0; k < h.n_heads; ++k) {
             d_w_uh[k]   = reinterpret_cast<__half*>(p); p += uh_bytes;
@@ -235,16 +282,50 @@ struct Q4Mtp3Runtime {
         d_e_tok = reinterpret_cast<__nv_bfloat16*>(p); p += (size_t)h.dim * sizeof(__nv_bfloat16);
         d_z     = reinterpret_cast<float*>(p);         p += (size_t)h.rank * sizeof(float);
         d_raw   = reinterpret_cast<float*>(p);
-        cudaStreamSynchronize(stream);
         free(hbuf);
         hdr = h;
+        n_heads_loaded = h.n_heads;
         active = true;
         return true;
     }
 
     void step_head(int head_idx, const __nv_bfloat16* d_h_in, const __nv_bfloat16* d_e_in,
                    __nv_bfloat16* d_h_out, cudaStream_t stream) {
-        int hi = (head_idx < 0) ? 0 : ((head_idx >= (int)Q4_MTP3_HEADS) ? ((int)Q4_MTP3_HEADS - 1) : head_idx);
+        if (!active || !d_slab) return;
+        int nh = (n_heads_loaded > 0u) ? (int)n_heads_loaded : (int)Q4_MTP3_HEADS;
+        int hi = (head_idx < 0) ? 0 : ((head_idx >= nh) ? (nh - 1) : head_idx);
+        /* Fast CUDA-Graph replay when stepping canonical (d_h_cur, d_e_tok) -> d_h_cur! */
+        if (stream != 0 && !graph_failed[hi] && d_h_in == d_h_cur && d_e_in == d_e_tok && d_h_out == d_h_cur) {
+            if (!graph_ready[hi]) {
+                cudaGraph_t g = NULL;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    kernel_q4_mtp3_up_silu<<<((int)Q4_MTP3_RANK + 3) / 4, 128, 0, stream>>>(
+                        d_h_cur, d_e_tok, d_w_uh[hi], d_w_ue[hi], d_z, (int)Q4_MTP3_DIM, (int)Q4_MTP3_RANK);
+                    kernel_q4_mtp3_down_res<<<((int)Q4_MTP3_DIM + 3) / 4, 128, 0, stream>>>(
+                        d_h_cur, d_z, d_w_d[hi], d_raw, (int)Q4_MTP3_DIM, (int)Q4_MTP3_RANK);
+                    kernel_q4_mtp3_norm_bf16<<<1, 256, 0, stream>>>(
+                        d_raw, d_norm_g[hi], d_h_cur, (int)Q4_MTP3_DIM);
+                    if (cudaStreamEndCapture(stream, &g) == cudaSuccess && g != NULL) {
+                        if (cudaGraphInstantiate(&graph_exec[hi], g, NULL, NULL, 0) == cudaSuccess) {
+                            graph_ready[hi] = true;
+                        } else {
+                            graph_failed[hi] = true;
+                            (void)cudaGetLastError();
+                        }
+                        cudaGraphDestroy(g);
+                    } else {
+                        graph_failed[hi] = true;
+                        (void)cudaGetLastError();
+                    }
+                } else {
+                    graph_failed[hi] = true;
+                    (void)cudaGetLastError();
+                }
+            }
+            if (graph_ready[hi] && cudaGraphLaunch(graph_exec[hi], stream) == cudaSuccess) {
+                return;
+            }
+        }
         kernel_q4_mtp3_up_silu<<<((int)Q4_MTP3_RANK + 3) / 4, 128, 0, stream>>>(
             d_h_in, d_e_in, d_w_uh[hi], d_w_ue[hi], d_z, (int)Q4_MTP3_DIM, (int)Q4_MTP3_RANK);
         kernel_q4_mtp3_down_res<<<((int)Q4_MTP3_DIM + 3) / 4, 128, 0, stream>>>(
